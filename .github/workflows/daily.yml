@@ -1,0 +1,32 @@
+name: daily-paper-run
+
+on:
+  schedule:
+    # 00:00 UTC = 08:00 北京时间；从 2027-01-01 起每天
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch state from last artifact (best effort)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: trader-state
+          path: data
+      - name: Daily paper cycle
+        run: python scripts/run_daily.py --db data/trader.db
+      - name: Tests
+        run: python -m pytest tests -q
+      - name: Upload state
+        uses: actions/upload-artifact@v4
+        with:
+          name: trader-state
+          path: data/trader.db
+          retention-days: 90

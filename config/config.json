@@ -1,0 +1,35 @@
+{
+  "capital_usd": 100000.0,
+  "mode": "paper",
+  "venues": ["binance", "bybit", "gate"],
+  "universe": [
+    "AAPL", "NVDA", "TSLA", "META", "MSFT", "AMZN", "GOOGL", "AVGO", "AMD", "NFLX",
+    "BABA", "INTC", "MU", "DELL", "AAOI", "PLTR", "CRCL", "COIN", "HOOD", "MSTR",
+    "SOXL", "SOXS", "TQQQ", "SQQQ", "QQQ", "SPY", "EWY", "SNDK", "NBIS", "ZHIPU",
+    "SKHYNIX", "SAMSUNG", "HYUNDAI", "XAU", "PAXG", "XAG", "CL", "DRAM", "CBRS"
+  ],
+  "settlements_per_day": {"binance": 3, "bybit": 3, "gate": 3},
+  "fee_bp": 5.0,
+  "slippage_bp": 2.0,
+  "position_pct": 0.10,
+  "max_positions": 5,
+  "max_venue_pct": 0.30,
+  "min_volume_usd_24h": 200000.0,
+  "open_threshold_apr": 0.08,
+  "close_threshold_apr": 0.02,
+  "max_hold_days": 14,
+  "optimize": {
+    "enabled": true,
+    "every_days": 7,
+    "min_history_days": 21,
+    "window_days": 60,
+    "improve_by": 0.10,
+    "grid": {
+      "open_threshold_apr": [0.04, 0.08, 0.12, 0.16],
+      "close_threshold_apr": [0.0, 0.02, 0.05],
+      "max_positions": [3, 5, 8],
+      "max_hold_days": [7, 14, 21]
+    }
+  },
+  "proxy": ""
+}
