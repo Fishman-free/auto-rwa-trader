@@ -20,9 +20,13 @@ RWA 股票/ETF 永续资金费套利的研究策略自动运行器：每天一�
 
 ## 每日流程
 
-1. **取行情**（`venues.py`）：Binance / Bybit / Gate / OKX 的公开资金费、标记价、24h 成交额，
-   统一成 `venue, underlying, symbol, rate, settlements_per_day, mark, volume_usd_24h`。
-   一个所失败只记警告，其余照跑；全部无行情记 `failed`，不静默。
+1. **取行情**（`venues.py`）：策略实际用到的 7 个场所——Binance、Bybit、Gate、OKX、Bitget、Hyperliquid（xyz 子所与主所）、Lighter——
+   的公开资金费、标记价、24h 成交额，统一成
+   `venue, underlying, symbol, rate, settlements_per_day, mark, volume_usd_24h`。
+   资金费结算频率：Binance/Bybit/Gate/OKX/Bitget 按 8 小时（3 次/日，个别合约按 Binance `fundingInfo` 的 `fundingIntervalHours` 修正），
+   Hyperliquid 与 Lighter 按每小时（24 次/日；Lighter 文档 funding period = 1h）。
+   一个所失败只记警告（每次请求失败重试两次），其余照跑；全部无行情记 `failed`，不静默。
+   OKX 逐合约、Lighter 逐市场取数，一轮约 40–60 秒。
 2. **发现信号**（`signals.py`）：同一底层 ≥2 个所且有成交额，按
    `gross_apr = (rate_short×日结算次数 − rate_long×日结算次数) × 365`
    取毛费率差最大方向；`cost_apr = 4×(taker费+滑点)×365/最大持有天数`；`net_apr = gross − cost`。
@@ -42,9 +46,9 @@ RWA 股票/ETF 永续资金费套利的研究策略自动运行器：每天一�
     config/config.json        本金、费用、阈值、单所上限、自优化网格
     src/rwa_trader/           venues/signals/engine/store/dashboard
     scripts/                  run_daily.py、serve_dashboard.py
-    data/fixtures/            2026-12-20 实取快照（离线测试用）
+    data/fixtures/            2026-12-20 实取快照（离线测试用；all7 为 7 所全量 280 行）
     scheduler/                Windows 计划任务脚本（每日 08:00，起 2027-01-01）
-    tests/test_trader.py      11 项
+    tests/test_trader.py      12 项
     .github/workflows/daily.yml  云端每日纸面跑（08:00 UTC+8 = 00:00 UTC）
 
 ## 定时任务（挂在本地，2027-01-01 起每天 08:00）
@@ -79,4 +83,6 @@ nautilus_trader 把系统拆成数据引擎、执行引擎、风控引擎、组�
   正值费率→空头收，负值→多头收，已在 `signals.py` 固定。
 - 自优化回放只算资金费与费用，不含价格波动（与 paper 记账分开看），采用建仓日费率持续到平仓的假设。
 - 换所之间标记价有基差（候选表 basis_bp），开仓未自动剔除异常基差，实盘前应加过滤。
+- Lighter 没有公开 24h 成交额，成交额记 0 不过滤；其资金费为每小时一次，费率取自 Lighter 公开的 funding-rates（仅 `exchange == "lighter"` 的行）。
+- Hyperliquid 股票/ETF 永续在 `xyz` 子所（符号 `xyz:SOXL` 等），主所另有 PAXG 等少数标的。
 - 不下真实订单、不接账户密钥。接实盘前必须补：交易所签名、持仓同步、拒单/部分成交处理、撤单追单、风控熔断。

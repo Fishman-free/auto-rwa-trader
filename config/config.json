@@ -1,14 +1,18 @@
 {
   "capital_usd": 100000.0,
   "mode": "paper",
-  "venues": ["binance", "bybit", "gate"],
+  "venues": ["binance", "bybit", "gate", "okx", "bitget", "hyperliquid", "lighter"],
   "universe": [
     "AAPL", "NVDA", "TSLA", "META", "MSFT", "AMZN", "GOOGL", "AVGO", "AMD", "NFLX",
     "BABA", "INTC", "MU", "DELL", "AAOI", "PLTR", "CRCL", "COIN", "HOOD", "MSTR",
     "SOXL", "SOXS", "TQQQ", "SQQQ", "QQQ", "SPY", "EWY", "SNDK", "NBIS", "ZHIPU",
-    "SKHYNIX", "SAMSUNG", "HYUNDAI", "XAU", "PAXG", "XAG", "CL", "DRAM", "CBRS"
+    "SKHYNIX", "SAMSUNG", "HYUNDAI", "XAU", "PAXG", "XAG", "CL", "DRAM", "CBRS",
+    "ORCL", "BMNR", "GME", "NOK"
   ],
-  "settlements_per_day": {"binance": 3, "bybit": 3, "gate": 3},
+  "settlements_per_day": {
+    "binance": 3, "bybit": 3, "gate": 3, "okx": 3, "bitget": 3,
+    "hyperliquid": 24, "lighter": 24
+  },
   "fee_bp": 5.0,
   "slippage_bp": 2.0,
   "position_pct": 0.10,

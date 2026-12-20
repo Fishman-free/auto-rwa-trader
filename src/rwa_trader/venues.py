@@ -6,6 +6,7 @@ mark, volume_usd_24h。只读公开行情，不需要密钥，不下单。
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from pathlib import Path
 
@@ -21,10 +22,17 @@ def _opener(proxy: str = ""):
 
 def get_json(url: str, body: dict | None = None, proxy: str = "", timeout: int = TIMEOUT):
     data = None if body is None else json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={
-        "User-Agent": "rwa-trader/1.0", "Content-Type": "application/json"})
-    with _opener(proxy).open(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    last = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=data, headers={
+            "User-Agent": "rwa-trader/1.0", "Content-Type": "application/json"})
+        try:
+            with _opener(proxy).open(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as e:  # SSL 断流/超时：重试两次
+            last = e
+            time.sleep(1.5 * (attempt + 1))
+    raise last
 
 
 def _f(x):
@@ -44,6 +52,14 @@ def _binance(cfg):
             vol[t["symbol"]] = _f(t.get("quoteVolume")) or 0.0
     except Exception:  # 成交量拿不到不阻断信号
         pass
+    interval: dict[str, float] = {}
+    try:  # 个别合约（如韩股永续）资金费间隔不是 8 小时，以交易所公告为准
+        for t in get_json(base + "/fapi/v1/fundingInfo", proxy=proxy):
+            h = _f(t.get("fundingIntervalHours"))
+            if h:
+                interval[t["symbol"]] = h
+    except Exception:
+        pass
     rows = []
     for x in px:
         s = x.get("symbol", "")
@@ -52,9 +68,11 @@ def _binance(cfg):
         u = s[:-4]
         if u not in cfg["universe"]:
             continue
+        hours = interval.get(s)
         rows.append(dict(venue="binance", underlying=u, symbol=s,
                          rate=_f(x.get("lastFundingRate")),
-                         settlements_per_day=cfg["settlements_per_day"]["binance"],
+                         settlements_per_day=(24.0 / hours if hours
+                                              else cfg["settlements_per_day"]["binance"]),
                          mark=_f(x.get("markPrice")), volume_usd_24h=vol.get(s, 0.0)))
     return rows
 
@@ -99,29 +117,117 @@ def _gate(cfg):
 
 def _okx(cfg):
     proxy = cfg.get("proxy", "")
+    from concurrent.futures import ThreadPoolExecutor
     ins = get_json("https://www.okx.com/api/v5/public/instruments?instType=SWAP", proxy=proxy)
-    rows = []
-    for x in ins.get("data", []):
-        inst = x.get("instId", "")
-        if not inst.endswith("-USDT-SWAP"):
-            continue
-        u = inst.split("-")[0]
-        if u not in cfg["universe"]:
-            continue
+    try:
+        tk = get_json("https://www.okx.com/api/v5/market/tickers?instType=SWAP", proxy=proxy)
+        last = {t["instId"]: _f(t.get("last")) for t in tk.get("data", [])}
+    except Exception:
+        last = {}
+    insts = [x["instId"] for x in ins.get("data", [])
+             if x.get("instId", "").endswith("-USDT-SWAP")
+             and x["instId"].split("-")[0] in cfg["universe"]]
+
+    def one(inst):
         try:
             fr = get_json("https://www.okx.com/api/v5/public/funding-rate?instId=" + inst,
                           proxy=proxy, timeout=15)
             d = (fr.get("data") or [{}])[0]
+            return inst, _f(d.get("fundingRate"))
         except Exception:
-            continue
-        rows.append(dict(venue="okx", underlying=u, symbol=inst,
-                         rate=_f(d.get("fundingRate")),
+            return inst, None
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        rates = dict(ex.map(one, insts))
+    rows = []
+    for inst in insts:
+        rows.append(dict(venue="okx", underlying=inst.split("-")[0], symbol=inst,
+                         rate=rates.get(inst),
                          settlements_per_day=cfg["settlements_per_day"].get("okx", 3),
-                         mark=_f(x.get("last")), volume_usd_24h=0.0))
+                         mark=last.get(inst), volume_usd_24h=0.0))
     return rows
 
 
-FETCHERS = {"binance": _binance, "bybit": _bybit, "gate": _gate, "okx": _okx}
+def _bitget(cfg):
+    proxy = cfg.get("proxy", "")
+    y = get_json("https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES",
+                 proxy=proxy)
+    rows = []
+    for x in y.get("data") or []:
+        s = x.get("symbol", "")
+        if not s.endswith("USDT"):
+            continue
+        u = s[:-4]
+        if u not in cfg["universe"]:
+            continue
+        rows.append(dict(venue="bitget", underlying=u, symbol=s,
+                         rate=_f(x.get("fundingRate")),
+                         settlements_per_day=cfg["settlements_per_day"]["bitget"],
+                         mark=_f(x.get("markPrice") or x.get("lastPr")),
+                         volume_usd_24h=_f(x.get("usdtVolume")) or 0.0))
+    return rows
+
+
+def _hyperliquid(cfg):
+    """Hyperliquid 资金费为每小时；股票/ETF 永续在 xyz 子所，主所另有 PAXG 等。"""
+    proxy = cfg.get("proxy", "")
+    rows = []
+    for dex in (None, "xyz"):
+        body = {"type": "metaAndAssetCtxs"}
+        if dex:
+            body["dex"] = dex
+        h = get_json("https://api.hyperliquid.xyz/info", body=body, proxy=proxy)
+        meta, ctxs = h[0], h[1]
+        for i, u in enumerate(meta.get("universe", [])):
+            name = u["name"]
+            asset = name.split(":", 1)[1] if ":" in name else name
+            if asset not in cfg["universe"] or i >= len(ctxs):
+                continue
+            c = ctxs[i]
+            rows.append(dict(venue="hyperliquid", underlying=asset, symbol=name,
+                             rate=_f(c.get("funding")),
+                             settlements_per_day=cfg["settlements_per_day"]["hyperliquid"],
+                             mark=_f(c.get("markPx")),
+                             volume_usd_24h=_f(c.get("dayNtlVlm")) or 0.0))
+    return rows
+
+
+def _lighter(cfg):
+    """Lighter 只有资金费与订单簿；标记价取盘口最优买卖中价，成交额未知记 0（不过滤）。"""
+    proxy = cfg.get("proxy", "")
+    from concurrent.futures import ThreadPoolExecutor
+    base = "https://mainnet.zklighter.elliot.ai/api/v1"
+    fr = get_json(base + "/funding-rates", proxy=proxy)
+    ob = get_json(base + "/orderBooks", proxy=proxy)
+    mids = {o["symbol"]: o.get("market_id") for o in ob.get("order_books", [])
+            if o.get("market_type") == "perp" and o.get("status") == "active"}
+    syms = []
+    for x in fr.get("funding_rates", []):
+        if x.get("exchange") == "lighter" and x.get("symbol") in cfg["universe"] \
+                and x.get("symbol") in mids:
+            syms.append((x["symbol"], _f(x.get("rate"))))
+
+    def mid(item):
+        u, _ = item
+        try:
+            bk = get_json(f"{base}/orderBookOrders?market_id={mids[u]}&limit=1",
+                          proxy=proxy, timeout=10)
+            asks, bids = bk.get("asks") or [], bk.get("bids") or []
+            if asks and bids:
+                return u, (_f(asks[0]["price"]) + _f(bids[0]["price"])) / 2.0
+        except Exception:
+            pass
+        return u, None
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        marks = dict(ex.map(mid, syms))
+    return [dict(venue="lighter", underlying=u, symbol=u, rate=rate,
+                 settlements_per_day=cfg["settlements_per_day"]["lighter"],
+                 mark=marks.get(u), volume_usd_24h=0.0) for u, rate in syms]
+
+
+FETCHERS = {"binance": _binance, "bybit": _bybit, "gate": _gate, "okx": _okx,
+            "bitget": _bitget, "hyperliquid": _hyperliquid, "lighter": _lighter}
 
 
 def _local_proxy_open() -> bool:
