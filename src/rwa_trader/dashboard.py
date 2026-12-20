@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 import json
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .engine import active_params, load_config
+from .engine import active_params, load_config, run_day
 from .store import Store
+
+_RUN_LOCK = threading.Lock()
+_RUN_STATE = {"running": False, "started": None, "result": None}
 
 
 def build_state(db_path: str | Path, cfg: dict) -> dict:
@@ -20,19 +24,25 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
         cfg = active_params(cfg, st)
         nav = st.nav_series(400)
         last = nav[-1] if nav else None
+        prev = nav[-2] if len(nav) > 1 else None
         peak = max((n["nav"] for n in nav), default=0.0)
         dd = (last["nav"] / peak - 1.0) if last and peak else 0.0
         pos = [dict(r) for r in st.q(
             "SELECT * FROM positions WHERE status='open' ORDER BY id DESC")]
         closed = [dict(r) for r in st.q(
-            "SELECT * FROM positions WHERE status='closed' ORDER BY exit_day DESC, id DESC LIMIT 20")]
+            "SELECT * FROM positions WHERE status='closed' ORDER BY exit_day DESC, id DESC LIMIT 30")]
         day = last["day"] if last else None
         cands = [dict(r) for r in st.q(
-            "SELECT * FROM candidates WHERE day=? ORDER BY net_apr DESC LIMIT 15", (day,))] if day else []
+            "SELECT * FROM candidates WHERE day=? ORDER BY net_apr DESC LIMIT 60", (day,))] if day else []
         opt = [dict(r) for r in st.q(
             "SELECT * FROM optimize_log ORDER BY day DESC LIMIT 10")]
         runs = [dict(r) for r in st.q("SELECT * FROM runs ORDER BY day DESC LIMIT 10")]
-        logs = [dict(r) for r in st.q("SELECT * FROM logs ORDER BY rowid DESC LIMIT 40")]
+        logs = [dict(r) for r in st.q("SELECT * FROM logs ORDER BY rowid DESC LIMIT 60")]
+        day_venues = []
+        if day:
+            day_venues = [dict(r) for r in st.q(
+                "SELECT venue, COUNT(*) AS n FROM market WHERE day=? GROUP BY venue ORDER BY n DESC",
+                (day,))]
         return {
             "summary": {
                 "day": day,
@@ -42,14 +52,17 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
                 "unrealized": last["unrealized"] if last else None,
                 "gross_exposure": last["gross_exposure"] if last else None,
                 "return_pct": ((last["nav"] / cfg["capital_usd"] - 1.0) * 100.0) if last else 0.0,
+                "daily_pnl": ((last["nav"] - prev["nav"]) if last and prev else None),
                 "max_drawdown_pct": dd * 100.0,
                 "days_recorded": len(nav),
                 "configured_positions": len(pos),
+                "candidates_today": len(cands),
             },
             "params": {k: cfg[k] for k in (
                 "open_threshold_apr", "close_threshold_apr", "max_positions",
                 "max_hold_days", "position_pct", "max_venue_pct", "fee_bp",
                 "slippage_bp", "capital_usd")},
+            "venues_today": day_venues,
             "nav": nav,
             "positions": pos,
             "closed_positions": closed,
@@ -57,136 +70,489 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
             "optimize_log": opt,
             "runs": runs,
             "logs": logs,
+            "job": dict(_RUN_STATE),
         }
     finally:
         st.close()
 
 
 PAGE = r"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RWA 永续自动交易看板</title>
+<title>RWA 资金费套利 · 运行看板</title>
 <style>
-  :root{--fg:#111;--muted:#555;--line:#d8d8d8;--bg:#fff;--up:#0a6b2c;--down:#a11}
-  *{forced-color-adjust:none;box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--fg);
-       font:14px/1.5 "Microsoft YaHei","Segoe UI",sans-serif}
-  header{padding:18px 24px;border-bottom:2px solid var(--fg)}
-  h1{margin:0 0 2px;font-size:20px;letter-spacing:.5px}
-  .sub{color:var(--muted);font-size:12px}
-  main{padding:16px 24px 40px;max-width:1280px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0 22px}
-  .cell{border:1px solid var(--line);padding:10px 12px}
-  .cell b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
-  .cell span{color:var(--muted);font-size:12px}
-  h2{font-size:15px;margin:24px 0 8px;padding-bottom:4px;border-bottom:1px solid var(--line)}
-  table{border-collapse:collapse;width:100%;font-size:13px}
-  th,td{border-bottom:1px solid var(--line);padding:5px 8px;text-align:right;white-space:nowrap}
-  th:first-child,td:first-child{text-align:left}
-  th{font-weight:600;color:var(--muted);text-align:right}
-  .pos{color:var(--up)} .neg{color:var(--down)} .muted{color:var(--muted)}
-  canvas{width:100%;height:220px;border:1px solid var(--line);display:block}
-  .row{display:flex;gap:24px;flex-wrap:wrap}
-  .row>div{flex:1 1 420px;min-width:320px}
-  pre{background:#f5f5f5;border:1px solid var(--line);padding:8px;max-height:220px;overflow:auto;
-      font-size:12px;margin:0}
-  footer{color:var(--muted);font-size:12px;padding:0 24px 24px}
-</style></head>
+:root{
+  --paper:#f2f0ea; --surface:#fbfaf6; --ink:#17181b; --ink-2:#4c4f55; --ink-3:#83868d;
+  --line:#dcd8cf; --line-2:#c4bfb2; --accent:#8a3b12; --pos:#1c7a4a; --neg:#b0351f;
+  --display:"Bahnschrift","Oswald","DIN Alternate","Segoe UI",sans-serif;
+  --body:"Mona Sans","Segoe UI Variable Text","Segoe UI","Microsoft YaHei",sans-serif;
+  --mono:"JetBrains Mono","Cascadia Mono","Consolas",monospace;
+}
+[data-theme="dark"]{
+  --paper:#111315; --surface:#17191c; --ink:#eceae4; --ink-2:#a8abb1; --ink-3:#8f949b;
+  --line:#292c30; --line-2:#3a3e44; --accent:#e0954f; --pos:#58c18d; --neg:#f07d66;
+}
+*{forced-color-adjust:none;box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--paper);color:var(--ink);font:14px/1.55 var(--body);
+     -webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer}
+.shell{display:grid;grid-template-columns:212px minmax(0,1fr);min-height:100vh}
+/* ---------- rail ---------- */
+.rail{border-right:1px solid var(--line);padding:22px 14px 18px;display:flex;flex-direction:column;gap:22px;
+      position:sticky;top:0;height:100vh}
+.brand{display:flex;flex-direction:column;gap:2px;padding:0 10px}
+.brand b{font:600 26px/1 var(--display);letter-spacing:.02em}
+.brand span{font:10px/1.4 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3)}
+nav{display:flex;flex-direction:column;gap:1px}
+nav button{text-align:left;padding:8px 10px;border-radius:3px;font:500 11px/1 var(--mono);
+  letter-spacing:.12em;text-transform:uppercase;color:var(--ink-2);display:flex;justify-content:space-between}
+nav button:hover{color:var(--ink);background:var(--surface)}
+nav button.on{background:var(--ink);color:var(--paper)}
+nav button em{font-style:normal;opacity:.55;margin-left:10px}
+.rail-foot{margin-top:auto;display:flex;flex-direction:column;gap:10px;padding:0 10px}
+.status{font:10px/1.6 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
+.status i{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ink-3);margin-right:6px;vertical-align:1px}
+.status i.live{background:var(--pos)}
+.status i.busy{background:var(--accent)}
+.toggle{align-self:flex-start;border:1px solid var(--line-2);border-radius:3px;padding:5px 9px;
+  font:500 10px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2)}
+.toggle:hover{border-color:var(--ink);color:var(--ink)}
+/* ---------- main ---------- */
+main{min-width:0}
+.top{position:sticky;top:0;z-index:5;background:var(--surface);border-bottom:1px solid var(--line);
+     padding:14px 30px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.top .date{display:flex;align-items:baseline;gap:12px}
+.top .date b{font:600 22px/1 var(--display);letter-spacing:.01em;font-variant-numeric:tabular-nums}
+.top .date span{font:10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3)}
+.actions{display:flex;gap:8px;align-items:center}
+.btn{border:1px solid var(--line-2);border-radius:3px;padding:7px 12px;font:500 11px/1 var(--mono);
+     letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2)}
+.btn:hover{border-color:var(--ink);color:var(--ink)}
+.btn.primary{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+.btn.primary:hover{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn[disabled]{opacity:.45;cursor:progress}
+.content{padding:24px 30px 70px;max-width:1240px}
+.pane{display:none}
+.pane.on{display:block}
+.eyebrow{font:500 10px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--ink-3);margin:26px 0 10px}
+.eyebrow:first-child{margin-top:0}
+h2{font:600 19px/1.2 var(--display);margin:0 0 12px;letter-spacing:.01em}
+.ledger{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));border-top:1px solid var(--line-2);
+        border-bottom:1px solid var(--line-2)}
+.ledger div{padding:14px 14px 12px;border-left:1px solid var(--line)}
+.ledger div:first-child{border-left:none;padding-left:0}
+.ledger span{display:block;font:10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);margin-bottom:8px}
+.ledger b{display:block;font:600 24px/1.05 var(--display);font-variant-numeric:tabular-nums}
+.ledger small{display:block;font:10px/1.6 var(--mono);color:var(--ink-3);margin-top:4px}
+.chart-wrap{position:relative;margin-top:6px}
+canvas{display:block;width:100%;height:260px}
+.tip{position:absolute;pointer-events:none;display:none;background:var(--ink);color:var(--paper);
+  font:11px/1.5 var(--mono);padding:6px 8px;border-radius:3px;white-space:nowrap;transform:translate(-50%,-110%)}
+.cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:34px;margin-top:6px}
+.cols.wide{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr)}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th{font:500 10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);
+   text-align:right;padding:0 8px 7px;border-bottom:1px solid var(--line-2);white-space:nowrap}
+td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;
+   font-variant-numeric:tabular-nums}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+td.name{font-weight:600;letter-spacing:.02em}
+th:last-child,td:last-child{padding-right:0}
+tbody tr:hover{background:var(--surface)}
+.empty{padding:14px 0;color:var(--ink-3);font:12px var(--mono)}
+.pos{color:var(--pos)} .neg{color:var(--neg)} .mut{color:var(--ink-3)}
+.chip{display:inline-block;border:1px solid var(--line-2);border-radius:2px;padding:1px 5px;
+  font:500 10px/1.4 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2)}
+.bar{display:inline-block;vertical-align:middle;height:7px;background:var(--ink);opacity:.75;
+     border-radius:1px;min-width:2px}
+.bar.soft{opacity:.25}
+.leg{font:11px var(--mono);color:var(--ink-2);letter-spacing:.02em}
+pre{margin:0;background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:12px 14px;
+    font:12px/1.7 var(--mono);max-height:520px;overflow:auto;white-space:pre-wrap}
+dl.params{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;margin:0;border-top:1px solid var(--line-2)}
+dl.params div{padding:10px 14px;border-bottom:1px solid var(--line);border-left:1px solid var(--line)}
+dl.params div:nth-child(3n+1){border-left:none;padding-left:0}
+dl.params dt{font:10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);margin-bottom:6px}
+dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabular-nums}
+.venues{display:flex;gap:18px;flex-wrap:wrap;font:11px var(--mono);color:var(--ink-2)}
+.venues b{font-weight:600;color:var(--ink)}
+.note{font:11px/1.6 var(--mono);color:var(--ink-3);margin-top:10px}
+@media (max-width:1000px){
+  .shell{grid-template-columns:1fr}
+  .rail{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;border-right:none;border-bottom:1px solid var(--line);padding:12px 16px;gap:14px}
+  .rail nav{flex-direction:row;flex-wrap:wrap}
+  .rail-foot{flex-direction:row;margin:0}
+  .ledger{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .ledger div:nth-child(4){border-left:none;padding-left:0}
+  .cols,.cols.wide{grid-template-columns:1fr}
+  .content{padding:18px 16px 50px}
+  .top{padding:12px 16px}
+  dl.params{grid-template-columns:repeat(2,minmax(0,1fr))}
+  dl.params div:nth-child(3n+1){border-left:1px solid var(--line);padding-left:14px}
+  dl.params div:nth-child(2n+1){border-left:none;padding-left:0}
+}
+</style>
+</head>
 <body>
-<header><h1>RWA 永续资金费套利 · 自动交易看板</h1>
-<div class="sub" id="stamp">加载中…</div></header>
-<main>
-  <div class="grid" id="cards"></div>
-  <h2>净值（paper）</h2>
-  <canvas id="chart" width="1200" height="220"></canvas>
-  <div class="row">
-    <div><h2>当前持仓</h2><table id="t-pos"></table></div>
-    <div><h2>今日信号 Top 15</h2><table id="t-cand"></table></div>
-  </div>
-  <div class="row">
-    <div><h2>已平仓（近 20）</h2><table id="t-closed"></table></div>
-    <div><h2>自优化记录</h2><table id="t-opt"></table></div>
-  </div>
-  <h2>当前参数</h2><table id="t-params"></table>
-  <h2>运行日志</h2><pre id="logs"></pre>
-</main>
-<footer>数据来自本机 sqlite；纸面账户，不下真实订单。页面每 30 秒刷新。</footer>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand"><b>RWA</b><span>Funding Carry · Paper</span></div>
+    <nav id="nav">
+      <button data-p="overview" class="on">总览</button>
+      <button data-p="signals">信号 <em id="n-sig"></em></button>
+      <button data-p="positions">持仓 <em id="n-pos"></em></button>
+      <button data-p="trades">成交</button>
+      <button data-p="model">参数与优化</button>
+      <button data-p="logs">日志</button>
+    </nav>
+    <div class="rail-foot">
+      <div class="status"><i id="dot"></i><span id="status-text">载入…</span></div>
+      <button class="toggle" id="theme">深色</button>
+    </div>
+  </aside>
+
+  <main>
+    <div class="top">
+      <div class="date"><b id="day">—</b><span id="day-meta"></span></div>
+      <div class="actions">
+        <button class="btn" id="refresh">刷新</button>
+        <button class="btn primary" id="run">运行今日</button>
+      </div>
+    </div>
+
+    <div class="content">
+      <section class="pane on" id="p-overview">
+        <div class="ledger" id="ledger"></div>
+        <div class="eyebrow">净值曲线</div>
+        <div class="chart-wrap"><canvas id="chart"></canvas><div class="tip" id="tip"></div></div>
+        <div class="cols wide">
+          <div>
+            <div class="eyebrow">当前持仓</div>
+            <table id="t-pos"></table>
+          </div>
+          <div>
+            <div class="eyebrow">今日信号 Top 10</div>
+            <table id="t-top"></table>
+          </div>
+        </div>
+        <div class="eyebrow">今日覆盖</div>
+        <div class="venues" id="venues"></div>
+        <div class="note" id="note"></div>
+      </section>
+
+      <section class="pane" id="p-signals">
+        <div class="eyebrow" id="sig-eyebrow">全部候选</div>
+        <h2>跨所资金费差</h2>
+        <table id="t-sig"></table>
+        <div class="note">毛年化 = 空腿费率 × 日结算次数 减 多腿费率 × 日结算次数，再乘 365。成本 = 四条边的手续费加滑点，按最长持有天数摊薄。净年化小于开仓线不开仓。</div>
+      </section>
+
+      <section class="pane" id="p-positions">
+        <div class="eyebrow">未平仓</div>
+        <h2>持仓明细</h2>
+        <table id="t-pos2"></table>
+        <div class="eyebrow">已平仓（近 30 笔）</div>
+        <table id="t-closed2"></table>
+      </section>
+
+      <section class="pane" id="p-trades">
+        <div class="eyebrow">已平仓记录</div>
+        <h2>成交与盈亏</h2>
+        <table id="t-trades"></table>
+      </section>
+
+      <section class="pane" id="p-model">
+        <div class="eyebrow">当前生效参数</div>
+        <h2>参数</h2>
+        <dl class="params" id="params"></dl>
+        <div class="eyebrow">自优化一周一次，只有夏普提高 10% 以上才切换</div>
+        <table id="t-opt"></table>
+        <div class="eyebrow">运行记录</div>
+        <table id="t-runs"></table>
+      </section>
+
+      <section class="pane" id="p-logs">
+        <div class="eyebrow">最近 60 条</div>
+        <h2>运行日志</h2>
+        <pre id="logs"></pre>
+      </section>
+    </div>
+  </main>
+</div>
+
 <script>
-const f2 = x => x==null ? '—' : Number(x).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
-const pct = x => x==null ? '—' : (x*100).toFixed(2)+'%';
-const cls = x => x>0 ? 'pos' : (x<0 ? 'neg' : '');
+const $ = s => document.querySelector(s);
+const fmt = (x, d=2) => x==null ? '—' : Number(x).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
+const pct = x => x==null ? '—' : (Number(x)*100).toFixed(2)+'%';
+const signed = x => x==null ? '—' : (x>0?'+':'')+fmt(x);
+const sgn = x => x>0 ? 'pos' : (x<0 ? 'neg' : '');
+let STATE = null, PANE = 'overview';
+
+/* ---- theme ---- */
+function setTheme(t){ document.documentElement.dataset.theme = t;
+  $('#theme').textContent = t === 'dark' ? '浅色' : '深色'; localStorage.setItem('rwa-theme', t); }
+setTheme(localStorage.getItem('rwa-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+$('#theme').onclick = () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+
+/* ---- nav ---- */
+document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
+  PANE = b.dataset.p;
+  document.querySelectorAll('#nav button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'p-' + PANE));
+});
+
 function table(el, head, rows){
-  const t=document.getElementById(el);
-  t.innerHTML='<tr>'+head.map(h=>'<th>'+h+'</th>').join('')+'</tr>'+
-    (rows.length?rows.map(r=>'<tr>'+r.join('')+'</tr>').join(''):'<tr><td colspan="'+head.length+'" class="muted">暂无</td></tr>');
+  const t = $(el);
+  t.innerHTML = '<tr>' + head.map(h => '<th>' + h + '</th>').join('') + '</tr>' +
+    (rows.length ? rows.map(r => '<tr>' + r.join('') + '</tr>').join('')
+                 : '<tr><td colspan="' + head.length + '" class="empty">暂无数据</td></tr>');
 }
+const td = (v, c='') => '<td class="' + c + '">' + v + '</td>';
+
+/* ---- chart ---- */
 function drawNav(nav){
-  const c=document.getElementById('chart'), g=c.getContext('2d');
-  const W=c.width,H=c.height,pad=30; g.clearRect(0,0,W,H);
-  if(nav.length<2){g.fillStyle='#555';g.font='13px sans-serif';g.fillText('尚无净值记录（至少运行两天后出现曲线）',pad,H/2);return;}
-  const ys=nav.map(n=>n.nav), lo=Math.min(...ys), hi=Math.max(...ys), span=(hi-lo)||1;
-  const X=i=>pad+(W-2*pad)*i/(nav.length-1), Y=v=>H-pad-(H-2*pad)*(v-lo)/span;
-  g.strokeStyle='#d8d8d8';g.lineWidth=1;
-  for(let k=0;k<=4;k++){const y=pad+(H-2*pad)*k/4;g.beginPath();g.moveTo(pad,y);g.lineTo(W-pad,y);g.stroke();
-    g.fillStyle='#555';g.font='11px sans-serif';g.fillText((hi-(hi-lo)*k/4).toFixed(0),2,y+3);}
-  g.strokeStyle='#111';g.lineWidth=2;g.beginPath();
-  nav.forEach((n,i)=>{i?g.lineTo(X(i),Y(n.nav)):g.moveTo(X(i),Y(n.nav))});g.stroke();
-  g.fillStyle='#555';g.font='11px sans-serif';
-  g.fillText(nav[0].day,pad,H-10); g.fillText(nav[nav.length-1].day,W-pad-70,H-10);
+  const c = $('#chart'), g = c.getContext('2d'), dpr = devicePixelRatio || 1;
+  const W = c.clientWidth, H = 260;
+  if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
+  g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,W,H);
+  const css = getComputedStyle(document.documentElement);
+  const col = n => css.getPropertyValue(n).trim();
+  const padL = 58, padR = 16, padT = 14, padB = 26;
+  if (nav.length < 2) {
+    g.fillStyle = col('--ink-3'); g.font = '12px ' + col('--mono');
+    g.fillText('至少跑两天才有曲线。点右上角“运行今日”记一天。', padL, H/2);
+    return;
+  }
+  const ys = nav.map(n => n.nav), lo = Math.min(...ys), hi = Math.max(...ys);
+  const span = (hi - lo) || Math.abs(hi) * 0.01 || 1;
+  const y0 = lo - span * 0.08, y1 = hi + span * 0.08;
+  const X = i => padL + (W - padL - padR) * i / (nav.length - 1);
+  const Y = v => padT + (H - padT - padB) * (1 - (v - y0) / (y1 - y0));
+  g.lineWidth = 1; g.strokeStyle = col('--line'); g.fillStyle = col('--ink-3');
+  g.font = '10px ' + col('--mono');
+  for (let k = 0; k <= 3; k++) {
+    const v = y0 + (y1 - y0) * k / 3, y = Y(v);
+    g.beginPath(); g.moveTo(padL, y); g.lineTo(W - padR, y); g.stroke();
+    g.fillText(fmt(v, 0), 4, y + 3);
+  }
+  // capital baseline
+  const cap = STATE.summary.capital;
+  if (cap >= y0 && cap <= y1) {
+    g.setLineDash([3,4]); g.strokeStyle = col('--line-2');
+    g.beginPath(); g.moveTo(padL, Y(cap)); g.lineTo(W - padR, Y(cap)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = col('--ink-3'); g.fillText('本金', W - padR - 30, Y(cap) - 4);
+  }
+  // area fill (flat, low alpha) + line
+  g.beginPath(); nav.forEach((n,i) => i ? g.lineTo(X(i), Y(n.nav)) : g.moveTo(X(i), Y(n.nav)));
+  g.lineTo(X(nav.length-1), H - padB); g.lineTo(X(0), H - padB); g.closePath();
+  g.fillStyle = col('--ink'); g.globalAlpha = 0.05; g.fill(); g.globalAlpha = 1;
+  g.beginPath(); nav.forEach((n,i) => i ? g.lineTo(X(i), Y(n.nav)) : g.moveTo(X(i), Y(n.nav)));
+  g.lineWidth = 1.6; g.strokeStyle = col('--ink'); g.stroke();
+  // last point
+  const lx = X(nav.length - 1), ly = Y(nav[nav.length - 1].nav);
+  g.beginPath(); g.arc(lx, ly, 3.2, 0, Math.PI * 2); g.fillStyle = col('--ink'); g.fill();
+  // x labels: first, mid, last
+  g.fillStyle = col('--ink-3');
+  [[0,'left'],[Math.floor((nav.length-1)/2),'center'],[nav.length-1,'right']].forEach(([i,a]) => {
+    g.textAlign = a === 'right' ? 'right' : (a === 'center' ? 'center' : 'left');
+    g.fillText(String(nav[i].day).slice(5), X(i), H - 8);
+  });
+  g.textAlign = 'left';
+  c._map = {X, Y, nav, W, H, padL, padR};
 }
-async function tick(){
-  try{
-    const s=await (await fetch('/api/state',{cache:'no-store'})).json();
-    const m=s.summary;
-    document.getElementById('stamp').textContent =
-      '数据日 '+(m.day||'—')+' · 记录 '+m.days_recorded+' 天 · 纸面账户';
-    document.getElementById('cards').innerHTML = [
-      ['净值 USD', f2(m.nav)], ['累计收益', (m.return_pct||0).toFixed(2)+'%'],
-      ['现金 USD', f2(m.cash)], ['浮动盈亏', f2(m.unrealized)],
-      ['总敞口 USD', f2(m.gross_exposure)], ['最大回撤', (m.max_drawdown_pct||0).toFixed(2)+'%'],
-      ['持仓数', m.configured_positions], ['本金 USD', f2(m.capital)]
-    ].map(([k,v])=>'<div class="cell"><b>'+v+'</b><span>'+k+'</span></div>').join('');
-    drawNav(s.nav);
-    table('t-pos',['底层','多腿','空腿','名义','建仓日','资金费','浮盈'],
-      s.positions.map(p=>[p.underlying,p.long_venue,p.short_venue,f2(p.notional),p.entry_day,
-        f2(p.funding_accrued),'<span class="'+cls(p.price_pnl)+'">'+f2(p.price_pnl)+'</span>']));
-    table('t-cand',['底层','多→空','毛年化','成本年化','净年化','基差bp'],
-      s.candidates.map(c=>[c.underlying,c.long_venue+' → '+c.short_venue,pct(c.gross_apr),
-        pct(c.cost_apr),'<b>'+pct(c.net_apr)+'</b>',(c.basis_bp||0).toFixed(1)]));
-    table('t-closed',['底层','建仓','平仓','原因','已实现'],
-      s.closed_positions.map(p=>[p.underlying,p.entry_day,p.exit_day||'—',p.close_reason||'—',
-        '<span class="'+cls(p.realized_pnl)+'">'+f2(p.realized_pnl)+'</span>']));
-    table('t-opt',['日期','采纳','原夏普','最优夏普'],
-      s.optimize_log.map(o=>[o.day,o.adopted?'是':'否',Number(o.metric).toFixed(2),Number(o.best_metric).toFixed(2)]));
-    table('t-params',['参数','值'],Object.entries(s.params).map(([k,v])=>[k,String(v)]));
-    document.getElementById('logs').textContent =
-      s.logs.map(l=>l.day+' ['+l.level+'] '+l.msg).join('\n')||'暂无';
-  }catch(e){ document.getElementById('stamp').textContent='看板读取失败: '+e; }
+$('#chart').addEventListener('mousemove', e => {
+  const c = $('#chart'), m = c._map; if (!m) return;
+  const r = c.getBoundingClientRect(), x = e.clientX - r.left;
+  const i = Math.max(0, Math.min(m.nav.length - 1, Math.round((x - m.padL) / (m.W - m.padL - m.padR) * (m.nav.length - 1))));
+  const n = m.nav[i], tip = $('#tip');
+  tip.style.display = 'block'; tip.style.left = m.X(i) + 'px'; tip.style.top = m.Y(n.nav) + 'px';
+  tip.textContent = n.day + '  ' + fmt(n.nav) + '  ' + signed(n.nav - STATE.summary.capital);
+});
+$('#chart').addEventListener('mouseleave', () => { $('#tip').style.display = 'none'; });
+
+/* ---- render ---- */
+function legHtml(l, s){ return '<span class="leg">' + l + '</span> <span class="leg mut">/</span> <span class="leg">' + s + '</span>'; }
+function ageOf(entryDay, day){ return entryDay && day ? Math.round((new Date(day) - new Date(entryDay)) / 86400000) : null; }
+
+function render(s){
+  STATE = s; const m = s.summary;
+  $('#day').textContent = m.day || '—';
+  $('#day-meta').textContent = (s.venues_today || []).length + ' 个场所 · 记录 ' + m.days_recorded + ' 天 · 纸面';
+  $('#n-sig').textContent = m.candidates_today || '';
+  $('#n-pos').textContent = m.configured_positions || '';
+
+  const job = s.job || {};
+  const run = (s.runs || [])[0] || {};
+  const dot = $('#dot');
+  dot.className = job.running ? 'busy' : (run.status === 'ok' ? 'live' : '');
+  $('#status-text').textContent = job.running ? '正在运行…'
+    : (run.status === 'ok' ? '上次运行 ' + (run.started_at || '').slice(5,16).replace('T',' ') + ' UTC' : '尚无运行记录');
+
+  // ledger
+  const exp = m.gross_exposure || 0, cap = m.capital || 1;
+  $('#ledger').innerHTML = [
+    ['净值 USD', fmt(m.nav), '今日 ' + signed(m.daily_pnl)],
+    ['累计收益', (m.return_pct>=0?'+':'') + fmt(m.return_pct) + '%', '本金 ' + fmt(cap,0)],
+    ['现金 USD', fmt(m.cash), '未用资金'],
+    ['浮动盈亏', signed(m.unrealized), '两条腿盯市'],
+    ['总敞口', fmt(exp,0), fmt(exp/cap*100,1) + '% 本金'],
+    ['最大回撤', fmt(m.max_drawdown_pct) + '%', m.configured_positions + ' 个持仓']
+  ].map(([k,v,sub]) => '<div><span>' + k + '</span><b>' + v + '</b><small>' + sub + '</small></div>').join('');
+
+  drawNav(s.nav || []);
+
+  const posRows = (s.positions || []).map(p => [
+    td('<span class="name">' + p.underlying + '</span>'),
+    td(legHtml(p.long_venue, p.short_venue)),
+    td(fmt(p.notional, 0)),
+    td(String(ageOf(p.entry_day, m.day)) + ' 天', 'mut'),
+    td('<span class="' + sgn(p.funding_accrued) + '">' + signed(p.funding_accrued) + '</span>'),
+    td('<span class="' + sgn(p.price_pnl) + '">' + signed(p.price_pnl) + '</span>')
+  ]);
+  const PHEAD = ['标的', '多腿 / 空腿', '名义 USD', '持有', '累计资金费', '浮动盈亏'];
+  table('#t-pos', PHEAD, posRows); table('#t-pos2', PHEAD.concat([]), posRows);
+
+  const maxNet = Math.max(0.0001, ...(s.candidates || []).map(c => c.net_apr));
+  const candRow = c => [
+    td('<span class="name">' + c.underlying + '</span>'),
+    td(legHtml(c.long_venue, c.short_venue)),
+    td(pct(c.gross_apr)),
+    td(pct(c.cost_apr), 'mut'),
+    td('<span class="bar" style="width:' + Math.max(2, 54 * c.net_apr / maxNet) + 'px"></span> ' + pct(c.net_apr)),
+    td(fmt(c.basis_bp, 1) + ' bp', 'mut')
+  ];
+  const CHEAD = ['标的', '多腿 / 空腿', '毛利年化', '成本', '净年化', '基差'];
+  table('#t-top', CHEAD, (s.candidates || []).slice(0, 10).map(candRow));
+  table('#t-sig', CHEAD, (s.candidates || []).map(candRow));
+
+  const closedRow = p => [
+    td('<span class="name">' + p.underlying + '</span>'),
+    td(legHtml(p.long_venue, p.short_venue)),
+    td(fmt(p.notional, 0)),
+    td(String(p.entry_day || '').slice(5)),
+    td(String(p.exit_day || '').slice(5)),
+    td('<span class="chip">' + (p.close_reason || '') + '</span>'),
+    td('<span class="' + sgn(p.realized_pnl) + '">' + signed(p.realized_pnl) + '</span>')
+  ];
+  const KHEAD = ['标的', '多腿 / 空腿', '名义 USD', '建仓', '平仓', '原因', '已实现'];
+  table('#t-trades', KHEAD, (s.closed_positions || []).map(closedRow));
+  table('#t-closed2', KHEAD, (s.closed_positions || []).map(closedRow));
+
+  // params
+  const p = s.params || {};
+  const P = [
+    ['本金 USD', fmt(p.capital_usd, 0)],
+    ['开仓线 净年化', pct(p.open_threshold_apr)],
+    ['平仓线 净年化', pct(p.close_threshold_apr)],
+    ['最大持仓', p.max_positions],
+    ['最长持有', p.max_hold_days + ' 天'],
+    ['单仓比例', pct(p.position_pct)],
+    ['单所上限', pct(p.max_venue_pct)],
+    ['手续费 单边', p.fee_bp + ' bp'],
+    ['滑点 单边', p.slippage_bp + ' bp']
+  ];
+  $('#params').innerHTML = P.map(([k,v]) => '<div><dt>' + k + '</dt><dd>' + v + '</dd></div>').join('');
+
+  table('#t-opt', ['日期', '采纳', '当前夏普', '最优夏普', '新参数'],
+    (s.optimize_log || []).map(o => [td(o.day), td(o.adopted ? '<span class="chip">已采纳</span>' : '<span class="mut">保留</span>'),
+      td(fmt(o.metric)), td(fmt(o.best_metric)), td('<span class="leg">' + (o.chosen || '') + '</span>')]));
+  table('#t-runs', ['日期', '状态', '开始 UTC', '备注'],
+    (s.runs || []).map(r => [td(r.day), td(r.status === 'ok' ? '<span class="chip">成功</span>' : '<span class="chip">' + r.status + '</span>'),
+      td('<span class="leg">' + String(r.started_at || '').slice(5,19).replace('T',' ') + '</span>'), td('<span class="mut">' + (r.note || '') + '</span>')]));
+
+  $('#venues').innerHTML = (s.venues_today || []).map(v => '<span>' + v.venue + ' <b>' + v.n + '</b> 行</span>').join('') || '<span class="mut">—</span>';
+  $('#note').textContent = '净年化按最长持有 ' + p.max_hold_days + ' 天摊薄往返成本；资金费按当日费率线性折算。纸面账户，不下真实订单。';
+  $('#sig-eyebrow').textContent = '数据日 ' + (m.day || '—') + ' · ' + (s.candidates || []).length + ' 个候选';
+  $('#logs').textContent = (s.logs || []).map(l => l.day + ' [' + l.level + '] ' + l.msg).join('\n') || '暂无日志';
 }
-tick(); setInterval(tick,30000);
-</script></body></html>
+
+async function load(){
+  try {
+    const r = await fetch('/api/state', {cache: 'no-store'});
+    render(await r.json());
+  } catch (e) { $('#status-text').textContent = '读取失败：' + e; }
+}
+
+$('#refresh').onclick = load;
+$('#run').onclick = async () => {
+  const b = $('#run'); b.disabled = true; b.textContent = '运行中…';
+  try {
+    const r = await fetch('/api/run', {method: 'POST'});
+    const j = await r.json();
+    if (!j.started) { alert(j.reason || '未启动'); }
+  } catch (e) { alert('请求失败：' + e); }
+  const t0 = Date.now();
+  const timer = setInterval(async () => {
+    await load();
+    const busy = STATE && STATE.job && STATE.job.running;
+    if (!busy || Date.now() - t0 > 180000) {
+      clearInterval(timer); b.disabled = false; b.textContent = '运行今日'; await load();
+    }
+  }, 4000);
+};
+
+load(); setInterval(load, 30000);
+</script>
+</body>
+</html>
 """
 
 
-def make_handler(db_path: str | Path, cfg: dict):
+def _start_run(db_path: str | Path, config_path: str | Path | None):
+    """后台线程跑一次 run_day；同一时间只允许一个。"""
+    if not _RUN_LOCK.acquire(blocking=False):
+        return {"started": False, "reason": "已有一次运行在进行，稍等"}
+    _RUN_STATE.update(running=True, started=None, result=None)
+
+    def job():
+        try:
+            cfg = load_config(config_path)
+            st = Store(db_path)
+            try:
+                _RUN_STATE["result"] = run_day(cfg, st)
+            finally:
+                st.close()
+        except Exception as e:  # 不让线程里的异常吞掉
+            _RUN_STATE["result"] = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+        finally:
+            _RUN_STATE["running"] = False
+            _RUN_LOCK.release()
+
+    threading.Thread(target=job, daemon=True).start()
+    return {"started": True}
+
+
+def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None = None):
     class H(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            path = urlparse(self.path).path
-            if path in ("/", "/index.html"):
-                body, ctype = PAGE.encode("utf-8"), "text/html; charset=utf-8"
-            elif path == "/api/state":
-                body = json.dumps(build_state(db_path, cfg),
-                                  ensure_ascii=False, default=str).encode("utf-8")
-                ctype = "application/json; charset=utf-8"
-            else:
-                self.send_error(404)
-                return
-            self.send_response(200)
+        def _send(self, code: int, body: bytes, ctype: str):
+            self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/api/state":
+                body = json.dumps(build_state(db_path, cfg),
+                                  ensure_ascii=False, default=str).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            else:
+                self.send_error(404)
+
+        def do_POST(self):  # noqa: N802
+            if urlparse(self.path).path == "/api/run":
+                body = json.dumps(_start_run(db_path, config_path),
+                                  ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            else:
+                self.send_error(404)
 
         def log_message(self, *a):  # 静默访问日志
             return
@@ -197,7 +563,7 @@ def make_handler(db_path: str | Path, cfg: dict):
 def serve(db_path: str | Path, port: int = 8788, host: str = "127.0.0.1",
           config_path: str | Path | None = None):
     cfg = load_config(config_path)
-    httpd = ThreadingHTTPServer((host, port), make_handler(db_path, cfg))
+    httpd = ThreadingHTTPServer((host, port), make_handler(db_path, cfg, config_path))
     print(f"dashboard: http://{host}:{port}/  (db={db_path})")
     try:
         httpd.serve_forever()
