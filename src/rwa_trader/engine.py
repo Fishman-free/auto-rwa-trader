@@ -43,6 +43,51 @@ def _days(a: str, b: str) -> int:
     return (date.fromisoformat(b) - date.fromisoformat(a)).days
 
 
+# ---------------------------------------------------------------- 策略规则
+def load_rate_history(store, exclude_day: str, lookback: int = 30) -> dict:
+    """从 market 表取今天之前的每日年化资金费：{(venue, underlying): {day: annual}}。"""
+    rows = store.q(
+        "SELECT day, venue, underlying, rate, settlements_per_day FROM market "
+        "WHERE day < ? ORDER BY day", (exclude_day,))
+    hist: dict = {}
+    for r in rows:
+        hist.setdefault((r["venue"], r["underlying"]), {})[r["day"]] = (
+            r["rate"] * r["settlements_per_day"] * 365.0)
+    today = datetime.fromisoformat(exclude_day).date()
+    for k in list(hist):
+        keep = [d for d in hist[k] if (today - date.fromisoformat(d)).days <= lookback]
+        hist[k] = {d: hist[k][d] for d in keep}
+    return hist
+
+
+def entry_ok(c: dict, cfg: dict) -> bool:
+    """按策略的开仓口径判断一个候选。"""
+    f = cfg.get("entry_filter", "net")
+    thr = cfg.get("open_threshold_apr", 0.0)
+    if f == "gross":
+        return c["gross_apr"] >= thr
+    if f == "persistent":
+        hd = c.get("history_days") or 0
+        return (c["net_apr"] >= thr and hd >= cfg.get("min_history_days", 5)
+                and (c.get("persistence") or 0.0) >= cfg.get("persistence_min", 0.8))
+    if f == "weak_week":
+        w = c.get("weak_week_apr")
+        hd = c.get("history_days") or 0
+        return (w is not None and hd >= cfg.get("min_history_days", 5)
+                and w >= thr and c["net_apr"] > 0)
+    return c["net_apr"] >= thr
+
+
+def rank_value(c: dict, cfg: dict) -> float:
+    k = cfg.get("rank_by", "net_apr")
+    if k == "gross_apr":
+        return c["gross_apr"]
+    if k == "weak_week":
+        w = c.get("weak_week_apr")
+        return w if w is not None else -9e9
+    return c["net_apr"]
+
+
 # ---------------------------------------------------------------- 单日
 def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = None,
             fixture: str | None = None, force: bool = False) -> dict:
@@ -75,12 +120,17 @@ def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = 
         store.x("INSERT OR REPLACE INTO market VALUES(?,?,?,?,?,?,?,?)",
                 (day, r["venue"], r["underlying"], r["symbol"], r["rate"],
                  r["settlements_per_day"], r["mark"], r.get("volume_usd_24h") or 0.0))
-    cands = signals.find_candidates(rows, cfg)
+    hist = load_rate_history(store, day)
+    cands = signals.find_candidates(rows, cfg, history=hist)
     for c in cands[:100]:
-        store.x("INSERT OR REPLACE INTO candidates VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        store.x("INSERT OR REPLACE INTO candidates(day, underlying, long_venue, short_venue, "
+                "gross_apr, cost_apr, net_apr, basis_bp, long_symbol, short_symbol, long_mark, "
+                "short_mark, history_days, persistence, weak_week_apr) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (day, c["underlying"], c["long_venue"], c["short_venue"], c["gross_apr"],
                  c["cost_apr"], c["net_apr"], c["basis_bp"], c["long_symbol"],
-                 c["short_symbol"], c["long_mark"], c["short_mark"]))
+                 c["short_symbol"], c["long_mark"], c["short_mark"],
+                 c.get("history_days"), c.get("persistence"), c.get("weak_week_apr")))
     lookup = {(r["venue"], r["underlying"]): r for r in rows}
     capital = float(cfg["capital_usd"])
     prev = store.nav_series(1)
@@ -107,7 +157,7 @@ def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = 
         age = _days(p["entry_day"], day)
         c = by_u.get(p["underlying"])
         reason = None
-        if age >= cfg["max_hold_days"]:
+        if cfg.get("max_hold_days") and age >= cfg["max_hold_days"]:
             reason = "max_hold"
         elif c is not None and c["net_apr"] < cfg["close_threshold_apr"]:
             reason = "signal_faded"
@@ -137,10 +187,10 @@ def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = 
         exposure[p["short_venue"]] = exposure.get(p["short_venue"], 0.0) + p["notional"]
     holds = {p["underlying"] for p in open_pos}
     notional = capital * cfg["position_pct"]
-    for c in cands:
+    pool = [c for c in cands if entry_ok(c, cfg)]
+    pool.sort(key=lambda c: rank_value(c, cfg), reverse=True)
+    for c in pool:
         if len(open_pos) >= cfg["max_positions"]:
-            break
-        if c["net_apr"] < cfg["open_threshold_apr"]:
             break
         if c["underlying"] in holds:
             continue
@@ -175,9 +225,9 @@ def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = 
             (day, nav, cash, unreal, gross, ""))
     store.x("UPDATE runs SET status='ok', note=? WHERE day=?", ("; ".join(errors), day))
 
-    # 5) 周度自优化
+    # 5) 自优化
     opt = None
-    if cfg.get("optimize", {}).get("enabled"):
+    if cfg.get("optimize", {}).get("enabled") and not cfg.get("optimize_locked"):
         opt = maybe_optimize(cfg, store, day)
     return {"day": day, "status": "ok", "nav": nav, "cash": cash,
             "unrealized": unreal, "gross_exposure": gross,
@@ -201,15 +251,16 @@ def _simulate(hist: list[tuple[str, list[dict]]], cfg: dict, p: dict) -> dict:
             r += pos["notional"] / capital * pos["gross_apr"] / 365.0
             age = _days(pos["day"], day)
             c = by.get(u)
-            if age >= p["max_hold_days"] or (c and c["net_apr"] < p["close_threshold_apr"]):
+            mh = p.get("max_hold_days")
+            if (mh and age >= mh) or (c and c["net_apr"] < p.get("close_threshold_apr", 0.0)):
                 cost = pos["notional"] * fee_rate
                 r -= cost / capital
                 trades += 1
                 open_.pop(u)
-        for c in cands:
+        ranked = sorted([c for c in cands if entry_ok(c, p)],
+                        key=lambda c: rank_value(c, p), reverse=True)
+        for c in ranked:
             if len(open_) >= p["max_positions"]:
-                break
-            if c["net_apr"] < p["open_threshold_apr"]:
                 break
             if c["underlying"] in open_:
                 continue

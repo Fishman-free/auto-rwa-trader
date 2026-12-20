@@ -27,6 +27,26 @@ RWA 股票/ETF 永续资金费套利的研究策略自动运行器：每天一�
 
 本机代理：`RWA_HTTP_PROXY=http://127.0.0.1:7897 python scripts/run_daily.py`（bybit、okx 需要代理时可加）。
 
+## 策略：每人的策略一个模拟账户
+
+`src/rwa_trader/strategies.py` 是策略表，每个策略一位负责人、一套参数、一个账户（`data/paper/<id>.db`）。
+页面右上角下拉框切换要看的账户，「策略对比」一页列出每个策略的模拟盘数据（净值、累计收益、持仓、可开/候选数、数据日）。
+
+| id | 负责人 | 口径（日频近似） |
+|---|---|---|
+| ma_netcarry | 马珠淇 | 净 carry 过 8% 开仓，跌破 2% 或满 14 天平仓 |
+| yuan_v3b | 袁泽生、刘承修（第二组） | W4-G2 v3b：全池毛 carry 排序，固定 42 天，顶档费率，零滑点 |
+| pan_h | 潘岩 | H：过去 14 天方向一致、7 天预期覆盖成本才开仓，不设固定到期 |
+| chen_s5 | 陈子轩 | S5：按两周中较弱一周的费差排序，28 天，3 仓 |
+
+每套都是按研究文档口径做的日频近似（没有分钟盘口和冲击曲线），不是原文回测的复刻，界面标「日频近似」。
+共用的基础配置在 `config/config.json`，各策略只覆盖表中列出的参数；除 ma_netcarry 外其余策略锁定自优化，避免网格改掉原文口径。
+
+    python scripts/run_daily.py --list              # 列出策略
+    python scripts/run_daily.py                     # 全部策略各跑一次
+    python scripts/run_daily.py --strategy pan_h    # 只跑一个
+    python scripts/backfill_history.py --days 14    # 回填 14 天资金费历史（pan_h / chen_s5 要用）
+
 ## 每日流程
 
 1. **取行情**（`venues.py`）：策略实际用到的 7 个场所——Binance、Bybit、Gate、OKX、Bitget、Hyperliquid（xyz 子所与主所）、Lighter——

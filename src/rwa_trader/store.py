@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS market(day TEXT, venue TEXT, underlying TEXT, symbol 
 CREATE TABLE IF NOT EXISTS candidates(day TEXT, underlying TEXT, long_venue TEXT, short_venue TEXT,
     gross_apr REAL, cost_apr REAL, net_apr REAL, basis_bp REAL,
     long_symbol TEXT, short_symbol TEXT, long_mark REAL, short_mark REAL,
+    history_days INTEGER, persistence REAL, weak_week_apr REAL,
     PRIMARY KEY(day, underlying));
 CREATE TABLE IF NOT EXISTS positions(id INTEGER PRIMARY KEY AUTOINCREMENT,
     underlying TEXT, long_venue TEXT, short_venue TEXT, notional REAL,
@@ -38,6 +39,12 @@ class Store:
         self.db = sqlite3.connect(self.path, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(candidates)")}
+        for name, typ in (("history_days", "INTEGER"), ("persistence", "REAL"),
+                          ("weak_week_apr", "REAL")):
+            if name not in cols:  # 老库补列
+                self.db.execute(f"ALTER TABLE candidates ADD COLUMN {name} {typ}")
+        self.db.commit()
 
     def q(self, sql: str, args=()):
         return self.db.execute(sql, args).fetchall()

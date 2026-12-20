@@ -9,9 +9,10 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from .engine import active_params, load_config, run_day
+from . import strategies
+from .engine import active_params, entry_ok, load_config, run_day
 from .store import Store
 
 _RUN_LOCK = threading.Lock()
@@ -34,6 +35,8 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
         day = last["day"] if last else None
         cands = [dict(r) for r in st.q(
             "SELECT * FROM candidates WHERE day=? ORDER BY net_apr DESC LIMIT 60", (day,))] if day else []
+        for c in cands:
+            c["pass_entry"] = bool(entry_ok(c, cfg))
         opt = [dict(r) for r in st.q(
             "SELECT * FROM optimize_log ORDER BY day DESC LIMIT 10")]
         runs = [dict(r) for r in st.q("SELECT * FROM runs ORDER BY day DESC LIMIT 10")]
@@ -57,6 +60,7 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
                 "days_recorded": len(nav),
                 "configured_positions": len(pos),
                 "candidates_today": len(cands),
+                "signals_pass": sum(1 for c in cands if c.get("pass_entry")),
             },
             "params": {k: cfg[k] for k in (
                 "open_threshold_apr", "close_threshold_apr", "max_positions",
@@ -74,6 +78,38 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
         }
     finally:
         st.close()
+
+
+def strategy_summary(sid: str, base_cfg: dict, data_dir) -> dict:
+    """单个策略账户的摘要，用于策略对比表。"""
+    cfg = strategies.strategy_cfg(base_cfg, sid)
+    path = strategies.db_path(sid, data_dir)
+    out = {**strategies.meta(sid), "id": sid, "day": None, "nav": None, "return_pct": None,
+           "positions": 0, "days": 0, "candidates": 0, "signals_pass": 0, "status": "未运行"}
+    if not Path(path).exists():
+        return out
+    st = build_state(path, cfg)
+    sm = st["summary"]
+    out.update(day=sm["day"], nav=sm["nav"], return_pct=sm["return_pct"],
+               positions=sm["configured_positions"], days=sm["days_recorded"],
+               candidates=sm["candidates_today"], signals_pass=sm.get("signals_pass", 0),
+               status="运行中" if (sm["day"] and sm["configured_positions"]) else ("已记账" if sm["day"] else "未运行"))
+    return out
+
+
+def build_multi_state(data_dir, base_cfg: dict, sid: str) -> dict:
+    if sid not in strategies.STRATEGIES:
+        sid = strategies.ORDER[0]
+    cfg = strategies.strategy_cfg(base_cfg, sid)
+    state = build_state(strategies.db_path(sid, data_dir), cfg)
+    state["strategy"] = strategies.meta(sid)
+    state["strategy_id"] = sid
+    state["strategy_options"] = [strategy_summary(s, base_cfg, data_dir) for s in strategies.ORDER]
+    state["strategy_params"] = {k: cfg[k] for k in (
+        "entry_filter", "rank_by", "open_threshold_apr", "close_threshold_apr",
+        "max_positions", "max_hold_days", "position_pct", "max_venue_pct",
+        "fee_bp", "slippage_bp") if k in cfg}
+    return state
 
 
 PAGE = r"""<!doctype html>
@@ -123,13 +159,24 @@ nav button em{font-style:normal;opacity:.55;margin-left:10px}
 /* ---------- main ---------- */
 main{min-width:0}
 .top{position:sticky;top:0;z-index:5;background:var(--surface);border-bottom:1px solid var(--line);
-     padding:14px 30px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+     padding:14px 30px;display:flex;align-items:center;justify-content:space-between;gap:12px 16px;flex-wrap:wrap}
+.top>*{flex-shrink:0}
+.top .date{white-space:nowrap}
 .top .date{display:flex;align-items:baseline;gap:12px}
 .top .date b{font:600 22px/1 var(--display);letter-spacing:.01em;font-variant-numeric:tabular-nums}
 .top .date span{font:10px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3)}
+.pick{display:flex;align-items:center;gap:10px}
+.pick label{font:10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3)}
+select{appearance:none;-webkit-appearance:none;background:var(--surface);color:var(--ink);
+  max-width:min(340px,56vw);text-overflow:ellipsis;
+  border:1px solid var(--line-2);border-radius:3px;padding:6px 26px 6px 9px;font:500 12px/1.2 var(--body);
+  cursor:pointer;background-image:linear-gradient(45deg,transparent 50%,var(--ink-3) 50%),linear-gradient(135deg,var(--ink-3) 50%,transparent 50%);
+  background-position:calc(100% - 13px) 50%,calc(100% - 9px) 50%;background-size:4px 4px;background-repeat:no-repeat}
+select:hover{border-color:var(--ink)}
+.owner{font:11px/1 var(--mono);color:var(--ink-2);letter-spacing:.04em}
 .actions{display:flex;gap:8px;align-items:center}
 .btn{border:1px solid var(--line-2);border-radius:3px;padding:7px 12px;font:500 11px/1 var(--mono);
-     letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2)}
+     letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2);white-space:nowrap}
 .btn:hover{border-color:var(--ink);color:var(--ink)}
 .btn.primary{background:var(--ink);border-color:var(--ink);color:var(--paper)}
 .btn.primary:hover{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -180,6 +227,10 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
 .venues{display:flex;gap:18px;flex-wrap:wrap;font:11px var(--mono);color:var(--ink-2)}
 .venues b{font-weight:600;color:var(--ink)}
 .note{font:11px/1.6 var(--mono);color:var(--ink-3);margin-top:10px}
+@media (max-width:760px){
+  .pick{width:100%}
+  #owner{display:none}
+}
 @media (max-width:1000px){
   .shell{grid-template-columns:1fr}
   .rail{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;border-right:none;border-bottom:1px solid var(--line);padding:12px 16px;gap:14px}
@@ -202,6 +253,7 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
     <div class="brand"><b>RWA</b><span>Funding Carry · Paper</span></div>
     <nav id="nav">
       <button data-p="overview" class="on">总览</button>
+      <button data-p="compare">策略对比</button>
       <button data-p="signals">信号 <em id="n-sig"></em></button>
       <button data-p="positions">持仓 <em id="n-pos"></em></button>
       <button data-p="trades">成交</button>
@@ -216,6 +268,11 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
 
   <main>
     <div class="top">
+      <div class="pick">
+        <label for="strat">策略</label>
+        <select id="strat"></select>
+        <span class="owner" id="owner"></span>
+      </div>
       <div class="date"><b id="day">—</b><span id="day-meta"></span></div>
       <div class="actions">
         <button class="btn" id="refresh">刷新</button>
@@ -241,6 +298,13 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
         <div class="eyebrow">今日覆盖</div>
         <div class="venues" id="venues"></div>
         <div class="note" id="note"></div>
+      </section>
+
+      <section class="pane" id="p-compare">
+        <div class="eyebrow">每人的策略各跑一个模拟账户，日频公开行情，同一起点 100,000 美元</div>
+        <h2>策略对比</h2>
+        <table id="t-cmp"></table>
+        <div class="note" id="cmp-note"></div>
       </section>
 
       <section class="pane" id="p-signals">
@@ -290,6 +354,7 @@ const pct = x => x==null ? '—' : (Number(x)*100).toFixed(2)+'%';
 const signed = x => x==null ? '—' : (x>0?'+':'')+fmt(x);
 const sgn = x => x>0 ? 'pos' : (x<0 ? 'neg' : '');
 let STATE = null, PANE = 'overview';
+let SID = localStorage.getItem('rwa-strategy') || '';
 
 /* ---- theme ---- */
 function setTheme(t){ document.documentElement.dataset.theme = t;
@@ -379,6 +444,31 @@ function ageOf(entryDay, day){ return entryDay && day ? Math.round((new Date(day
 
 function render(s){
   STATE = s; const m = s.summary;
+  const st = s.strategy || {owner:'', title:''};
+  $('#owner').textContent = st.title || '';
+  const sel = $('#strat');
+  const opts = s.strategy_options || [];
+  if (sel.options.length !== opts.length) {
+    sel.innerHTML = opts.map(o => '<option value="' + o.id + '">' + o.owner + '</option>').join('');
+  }
+  if (sel.value !== (s.strategy_id || '')) sel.value = s.strategy_id || '';
+  table('#t-cmp', ['策略', '负责人', '口径', '数据日', '天数', '净值', '累计收益', '持仓', '可开 / 候选', '状态'],
+    opts.map(o => [
+      td('<span class="name">' + o.title + '</span><br><span class="leg mut">' + o.id + '</span>'),
+      td('<span class="leg">' + o.owner + '</span>'),
+      td('<span class="leg mut">' + (o.daily_approx ? '日频近似' : '原文') + '</span>'),
+      td(o.day || '—'), td(o.days || 0), td(fmt(o.nav)),
+      td(o.return_pct == null ? '—' : '<span class="' + sgn(o.return_pct) + '">' + (o.return_pct>=0?'+':'') + fmt(o.return_pct) + '%</span>'),
+      td(o.positions || 0), td((o.signals_pass || 0) + ' / ' + (o.candidates || 0)),
+      td('<span class="chip">' + o.status + '</span>')
+    ]));
+  $('#cmp-note').textContent = '点击任意一行或顶部下拉框切换要看的账户。各策略参数（开仓线、持有上限、费率、单仓比例）在“参数与优化”里。';
+  document.querySelectorAll('#t-cmp tr').forEach((tr, i) => {
+    if (i === 0 || !opts[i - 1]) return;
+    tr.style.cursor = 'pointer';
+    tr.onclick = () => { SID = opts[i - 1].id; localStorage.setItem('rwa-strategy', SID);
+      $('#strat').value = SID; load(); };
+  });
   $('#day').textContent = m.day || '—';
   $('#day-meta').textContent = (s.venues_today || []).length + ' 个场所 · 记录 ' + m.days_recorded + ' 天 · 纸面';
   $('#n-sig').textContent = m.candidates_today || '';
@@ -425,8 +515,10 @@ function render(s){
     td(fmt(c.basis_bp, 1) + ' bp', 'mut')
   ];
   const CHEAD = ['标的', '多腿 / 空腿', '毛利年化', '成本', '净年化', '基差'];
-  table('#t-top', CHEAD, (s.candidates || []).slice(0, 10).map(candRow));
-  table('#t-sig', CHEAD, (s.candidates || []).map(candRow));
+  const CH2 = CHEAD.concat(['可开']);
+  const candRow2 = c => candRow(c).concat([td(c.pass_entry ? '<span class="chip">是</span>' : '<span class="mut">—</span>')]);
+  table('#t-top', CH2, (s.candidates || []).slice(0, 10).map(candRow2));
+  table('#t-sig', CH2, (s.candidates || []).map(candRow2));
 
   const closedRow = p => [
     td('<span class="name">' + p.underlying + '</span>'),
@@ -443,12 +535,16 @@ function render(s){
 
   // params
   const p = s.params || {};
+  const sp = s.strategy_params || {};
   const P = [
+    ['策略', (s.strategy && s.strategy.owner) ? s.strategy.owner + ' · ' + s.strategy.title : '—'],
+    ['开仓口径', sp.entry_filter || '—'],
+    ['排序依据', sp.rank_by || '—'],
     ['本金 USD', fmt(p.capital_usd, 0)],
     ['开仓线 净年化', pct(p.open_threshold_apr)],
     ['平仓线 净年化', pct(p.close_threshold_apr)],
     ['最大持仓', p.max_positions],
-    ['最长持有', p.max_hold_days + ' 天'],
+    ['最长持有', p.max_hold_days == null ? '不设到期' : (p.max_hold_days + ' 天')],
     ['单仓比例', pct(p.position_pct)],
     ['单所上限', pct(p.max_venue_pct)],
     ['手续费 单边', p.fee_bp + ' bp'],
@@ -471,16 +567,22 @@ function render(s){
 
 async function load(){
   try {
-    const r = await fetch('/api/state', {cache: 'no-store'});
-    render(await r.json());
+    const r = await fetch('/api/state' + (SID ? '?strategy=' + encodeURIComponent(SID) : ''), {cache: 'no-store'});
+    const s = await r.json();
+    if (s.strategy_id && s.strategy_id !== SID) { SID = s.strategy_id; localStorage.setItem('rwa-strategy', SID); }
+    render(s);
   } catch (e) { $('#status-text').textContent = '读取失败：' + e; }
 }
+
+$('#strat').onchange = e => {
+  SID = e.target.value; localStorage.setItem('rwa-strategy', SID); load();
+};
 
 $('#refresh').onclick = load;
 $('#run').onclick = async () => {
   const b = $('#run'); b.disabled = true; b.textContent = '运行中…';
   try {
-    const r = await fetch('/api/run', {method: 'POST'});
+    const r = await fetch('/api/run' + (SID ? '?strategy=' + encodeURIComponent(SID) : ''), {method: 'POST'});
     const j = await r.json();
     if (!j.started) { alert(j.reason || '未启动'); }
   } catch (e) { alert('请求失败：' + e); }
@@ -501,7 +603,7 @@ load(); setInterval(load, 30000);
 """
 
 
-def _start_run(db_path: str | Path, config_path: str | Path | None):
+def _start_run(db_path: str | Path, config_path: str | Path | None, sid: str | None = None):
     """后台线程跑一次 run_day；同一时间只允许一个。"""
     if not _RUN_LOCK.acquire(blocking=False):
         return {"started": False, "reason": "已有一次运行在进行，稍等"}
@@ -510,6 +612,8 @@ def _start_run(db_path: str | Path, config_path: str | Path | None):
     def job():
         try:
             cfg = load_config(config_path)
+            if sid:
+                cfg = strategies.strategy_cfg(cfg, sid)
             st = Store(db_path)
             try:
                 _RUN_STATE["result"] = run_day(cfg, st)
@@ -525,7 +629,11 @@ def _start_run(db_path: str | Path, config_path: str | Path | None):
     return {"started": True}
 
 
-def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None = None):
+def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None = None,
+                 data_dir: str | Path | None = None):
+    data_dir = data_dir or strategies.data_dir()
+    default_sid = "ma_netcarry" if "ma_netcarry" in strategies.STRATEGIES else strategies.ORDER[0]
+
     class H(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, ctype: str):
             self.send_response(code)
@@ -536,19 +644,26 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
             self.wfile.write(body)
 
         def do_GET(self):  # noqa: N802
-            path = urlparse(self.path).path
+            u = urlparse(self.path)
+            path = u.path
+            q = parse_qs(u.query)
+            sid = (q.get("strategy") or [default_sid])[0]
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/state":
-                body = json.dumps(build_state(db_path, cfg),
+                body = json.dumps(build_multi_state(data_dir, cfg, sid),
                                   ensure_ascii=False, default=str).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             else:
                 self.send_error(404)
 
         def do_POST(self):  # noqa: N802
-            if urlparse(self.path).path == "/api/run":
-                body = json.dumps(_start_run(db_path, config_path),
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            sid = (q.get("strategy") or [default_sid])[0]
+            if u.path == "/api/run":
+                target = strategies.db_path(sid, data_dir) if sid in strategies.STRATEGIES else db_path
+                body = json.dumps(_start_run(target, config_path, sid),
                                   ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             else:
@@ -561,9 +676,11 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
 
 
 def serve(db_path: str | Path, port: int = 8788, host: str = "127.0.0.1",
-          config_path: str | Path | None = None):
+          config_path: str | Path | None = None, data_dir: str | Path | None = None):
     cfg = load_config(config_path)
-    httpd = ThreadingHTTPServer((host, port), make_handler(db_path, cfg, config_path))
+    data_dir = data_dir or strategies.data_dir()
+    httpd = ThreadingHTTPServer((host, port),
+                                make_handler(db_path, cfg, config_path, data_dir))
     print(f"dashboard: http://{host}:{port}/  (db={db_path})")
     try:
         httpd.serve_forever()

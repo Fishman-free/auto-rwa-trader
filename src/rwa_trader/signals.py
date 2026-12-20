@@ -16,14 +16,36 @@ def roundtrip_cost_bp(cfg: dict) -> float:
 
 
 def cost_apr(cfg: dict, hold_days: float) -> float:
-    return roundtrip_cost_bp(cfg) / 1e4 * 365.0 / max(hold_days, 1.0)
+    return roundtrip_cost_bp(cfg) / 1e4 * 365.0 / max(hold_days or 14, 1.0)
 
 
 def annual_funding(row: dict) -> float:
     return row["rate"] * row["settlements_per_day"] * 365.0
 
 
-def find_candidates(rows: list[dict], cfg: dict) -> list[dict]:
+def _enrich(cand: dict, history: dict | None, lookback: int = 14):
+    """补历史量：history_days / persistence / weak_week_apr（不含今天）。"""
+    cand.update(history_days=0, persistence=None, weak_week_apr=None)
+    if not history:
+        return cand
+    ls = history.get((cand["long_venue"], cand["underlying"])) or {}
+    ss = history.get((cand["short_venue"], cand["underlying"])) or {}
+    common = sorted(set(ls) & set(ss))[-lookback:]
+    if not common:
+        return cand
+    diffs = [ss[d] - ls[d] for d in common]
+    cand["history_days"] = len(diffs)
+    cand["persistence"] = sum(1 for x in diffs if x > 0) / len(diffs)
+    last7 = diffs[-7:]
+    prev7 = diffs[:-7][-7:]
+    means = [sum(last7) / len(last7)]
+    if prev7:
+        means.append(sum(prev7) / len(prev7))
+    cand["weak_week_apr"] = min(means)
+    return cand
+
+
+def find_candidates(rows: list[dict], cfg: dict, history: dict | None = None) -> list[dict]:
     by: dict[str, dict[str, dict]] = {}
     for r in rows:
         if not r.get("ok", True):
@@ -33,7 +55,7 @@ def find_candidates(rows: list[dict], cfg: dict) -> list[dict]:
             continue
         by.setdefault(r["underlying"], {})[r["venue"]] = r
 
-    hold = cfg["max_hold_days"]
+    hold = cfg.get("cost_horizon_days") or cfg.get("max_hold_days") or 14
     c_apr = cost_apr(cfg, hold)
     out = []
     for u, legs in by.items():
@@ -56,6 +78,6 @@ def find_candidates(rows: list[dict], cfg: dict) -> list[dict]:
             if best is None or cand["gross_apr"] > best["gross_apr"]:
                 best = cand
         if best:
-            out.append(best)
+            out.append(_enrich(best, history))
     out.sort(key=lambda c: c["net_apr"], reverse=True)
     return out
