@@ -50,8 +50,10 @@ class Store:
         return self.db.execute(sql, args).fetchall()
 
     def x(self, sql: str, args=()):
+        in_transaction = self.db.in_transaction
         self.db.execute(sql, args)
-        self.db.commit()
+        if not in_transaction:
+            self.db.commit()
 
     def close(self):
         self.db.commit()

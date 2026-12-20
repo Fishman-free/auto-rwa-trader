@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from rwa_trader import strategies, venues  # noqa: E402
+from rwa_trader import strategies, venues, realtime  # noqa: E402
 from rwa_trader.engine import load_config, run_day  # noqa: E402
 from rwa_trader.store import Store  # noqa: E402
 
@@ -28,14 +28,14 @@ def main(argv=None) -> int:
     ap.add_argument("--db", default=None, help="只跑单策略时指定自定义 db 路径")
     ap.add_argument("--day", default=None, help="UTC 日期 YYYY-MM-DD，默认今天")
     ap.add_argument("--fixture", default=None, help="离线行情快照 JSON")
-    ap.add_argument("--force", action="store_true", help="该日已记账也重跑（慎用）")
+    ap.add_argument("--force", action="store_true", help="兼容旧命令；不重复结算已记账日")
     ap.add_argument("--list", action="store_true", help="列出策略")
     a = ap.parse_args(argv)
 
     if a.list:
         for sid in strategies.ORDER:
             m = strategies.meta(sid)
-            print(sid, "|", m["owner"], "|", m["title"])
+            print(m['code'], '|', m['title'], '|', m['note'])
         return 0
 
     ids = strategies.ORDER if a.strategy == "all" else [a.strategy]
@@ -45,13 +45,11 @@ def main(argv=None) -> int:
             return 2
 
     base = load_config(a.config)
-    rows, errors = None, []
+    rows = snap = None
     if a.fixture:
         rows = venues.load_fixture(Path(a.fixture))
     else:
-        rows, errors = venues.fetch_live(strategies.strategy_cfg(base, ids[0]))
-        for e in errors:
-            print("warn:", e)
+        snap = realtime.capture(base)
 
     results = []
     for sid in ids:
@@ -59,7 +57,7 @@ def main(argv=None) -> int:
         db = Path(a.db) if (a.db and len(ids) == 1) else strategies.db_path(sid, a.data_dir)
         st = Store(db)
         try:
-            res = run_day(cfg, st, day=a.day, rows=rows, force=a.force)
+            res = run_day(cfg, st, day=a.day, rows=rows, snapshot=snap, force=a.force)
             res["strategy"] = sid
             results.append(res)
         finally:

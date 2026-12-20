@@ -66,22 +66,22 @@ def test_open_funding_close_accounting(tmp_path):
     cfg = cfg_tmp()
     d1 = [row("binance", "AAA", 0.0), row("bybit", "AAA", RATE)]
     r1 = run_day(cfg, st, day="2026-12-01", rows=d1)
-    assert r1["open_positions"] == 1 and abs(r1["nav"] - (100000 - 7.0)) < 1e-6
+    assert r1["open_positions"] == 1 and abs(r1["nav"] - (100000 - 14.0)) < 1e-6
     pos = st.open_positions()[0]
     assert pos["long_venue"] == "binance" and abs(pos["notional"] - 10000.0) < 1e-9
 
     r2 = run_day(cfg, st, day="2026-12-02", rows=d1)
     # 空腿每结算收 0.05% × 3 次：当日资金费 +15 美元
-    assert abs(r2["cash"] - (99993.0 + 15.0)) < 1e-6
+    assert abs(r2["cash"] - (99986.0 + 15.0)) < 1e-6
     assert st.open_positions()[0]["funding_accrued"] == pytest.approx(15.0)
 
-    # 信号消失 → 平仓，退出费 7 美元
+    # 信号消失 → 平仓，双腿退出费 14 美元
     d3 = [row("binance", "AAA", 0.0), row("bybit", "AAA", 0.0)]
     r3 = run_day(cfg, st, day="2026-12-03", rows=d3)
-    assert r3["open_positions"] == 0 and abs(r3["cash"] - (100008.0 - 7.0)) < 1e-6
+    assert r3["open_positions"] == 0 and abs(r3["cash"] - (100001.0 - 14.0)) < 1e-6
     closed = st.q("SELECT * FROM positions WHERE status='closed'")[0]
     assert closed["close_reason"] == "signal_gone"
-    assert closed["realized_pnl"] == pytest.approx(15.0 - 7.0 - 7.0)
+    assert closed["realized_pnl"] == pytest.approx(15.0 - 14.0 - 14.0)
     st.close()
 
 
@@ -100,8 +100,8 @@ def test_max_hold_and_price_pnl(tmp_path):
     r3 = run_day(cfg, st, day="2026-12-03", rows=d2)
     closed = st.q("SELECT * FROM positions WHERE status='closed' ORDER BY id DESC")[0]
     assert closed["close_reason"] == "max_hold"
-    # 资金费 2 天 × 30 美元 = 60，价格 -1000，进出费各 7
-    assert closed["realized_pnl"] == pytest.approx(-1000.0 + 60.0 - 14.0)
+    # 资金费 2 天 × 30 美元 = 60，价格 -1000，进出费各 14
+    assert closed["realized_pnl"] == pytest.approx(-1000.0 + 60.0 - 28.0)
     st.close()
 
 
@@ -136,8 +136,8 @@ def test_same_day_rerun_is_skipped(tmp_path):
     assert again["status"] == "skipped"
     assert len(st.q("SELECT * FROM nav")) == 1
     assert st.q("SELECT COUNT(*) c FROM positions")[0]["c"] == 1
-    # force 才重跑
-    assert run_day(cfg, st, day="2026-12-01", rows=d1, force=True)["status"] == "ok"
+    # 即使强制刷新，也不允许重复计息。
+    assert run_day(cfg, st, day="2026-12-01", rows=d1, force=True)["status"] == "skipped"
     st.close()
 
 
@@ -204,7 +204,7 @@ def test_dashboard_state(tmp_path):
     st.close()
     s = build_state(db, load_config(ROOT / "config" / "config.json"))
     assert s["summary"]["day"] == "2026-12-01"
-    assert s["summary"]["nav"] == pytest.approx(99993.0)
+    assert s["summary"]["nav"] == pytest.approx(99986.0)
     assert len(s["positions"]) == 1 and s["candidates"]
     assert "forced-color-adjust" in PAGE and "fetch('/api/state'" in PAGE
 
@@ -297,7 +297,7 @@ def test_multi_state_lists_all_strategies(tmp_path):
     assert s["strategy_id"] == "ma_netcarry"
     assert len(s["strategy_options"]) == 4
     me = [o for o in s["strategy_options"] if o["id"] == "ma_netcarry"][0]
-    assert me["day"] == "2026-12-01" and me["nav"] == pytest.approx(99993.0)
+    assert me["day"] == "2026-12-01" and me["nav"] == pytest.approx(99986.0)
     others = [o for o in s["strategy_options"] if o["id"] != "ma_netcarry"]
     assert all(o["status"] == "未运行" for o in others)
     assert s["strategy_params"]["entry_filter"] == "net"

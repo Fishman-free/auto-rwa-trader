@@ -1,0 +1,70 @@
+"""双腿全成或全拒的纸面撮合；数量是标的单位，金额是 USD。"""
+import math
+
+
+def sweep(book, buy, amount, *, quote, sizes=None):
+    """开仓按报价币预算扫单；平仓按开仓时的实际标的数量反向扫单。"""
+    if not book or not 0 <= book.get('age_s', math.inf) <= 15:
+        return None
+    bids, asks = book.get('bids'), book.get('asks')
+    if not bids or not asks or not 0 < bids[0][0] < asks[0][0]:
+        return None
+    mid = (asks[0][0] + bids[0][0]) / 2
+    levels = asks if buy else bids
+    remaining, value, qty = amount, 0., 0.
+    previous = levels[0][0]
+    for i, (price, size, *_) in enumerate(levels):
+        if not (price > 0 and size > 0 and math.isfinite(price) and math.isfinite(size)):
+            return None
+        if (price < previous if buy else price > previous):
+            return None
+        previous = price
+        if sizes is not None:
+            size = sizes.get(i, size)
+        take = min(size, remaining / price if quote else remaining)
+        if sizes is not None:
+            sizes[i] = size - take
+        value += price * take
+        qty += take
+        remaining -= price * take if quote else take
+        if remaining <= amount * 1e-12:
+            vwap = value / qty
+            return dict(mark=vwap, notional=value, slip_bp=abs(vwap / mid - 1) * 1e4)
+    return None
+
+
+def match(pair, notional, cfg, books, *, opening, marks, remaining=None):
+    legs = []
+    pending = {}  # 仅复制本次触及的盘口侧，双腿都通过才提交；盘中估值不扣量。
+    for leg in ('long', 'short'):
+        venue = pair[leg + '_venue']
+        qty = None if opening else notional / pair['entry_' + leg + '_mark']
+        if books is None:  # only the explicit, offline snapshot path
+            fill = dict(mark=marks[leg], notional=notional, slip_bp=cfg['slippage_bp'])
+            cost = cfg['fee_bp'] + cfg['slippage_bp']
+        else:
+            buy = (leg == 'long') == opening
+            key = (venue, pair['underlying'], buy)
+            if remaining is not None:
+                pending[key] = remaining.get(key, {}).copy()
+            fill = sweep(books.get((venue, pair['underlying'])), buy,
+                         notional if opening else qty, quote=opening, sizes=pending.get(key))
+            if not fill or fill['slip_bp'] > cfg.get('max_slippage_bp', 100):
+                return None
+            cost = cfg['fee_bp']  # VWAP already includes spread + book impact
+        legs.append(dict(fill, leg=leg, venue=venue, fee=fill['notional'] * cost / 1e4))
+    if remaining is not None:
+        remaining.update(pending)
+    return legs
+
+
+def record(store, day, pid, action, legs):
+    for f in legs:
+        store.x('INSERT INTO fills VALUES(?,?,?,?,?,?,?,?)',
+                (day, pid, f['leg'], f['venue'], action, f['notional'], f['mark'], f['fee']))
+        store.log(day, 'info', f"#{pid} {action} {f['leg']} {f['venue']} "
+                  f"均价 {f['mark']:.6f} 单腿成本 {f['fee']:.4f} 滑点 {f['slip_bp']:.3f} bp")
+
+
+def price_pnl(pos, long_price, short_price):
+    return pos['notional'] * (long_price / pos['entry_long_mark'] - short_price / pos['entry_short_mark'])

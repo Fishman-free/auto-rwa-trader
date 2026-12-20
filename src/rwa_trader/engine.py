@@ -9,7 +9,7 @@ import statistics
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import signals, venues
+from . import execution, signals, venues
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -31,12 +31,10 @@ def active_params(cfg: dict, store) -> dict:
         return dict(cfg)
     p = json.loads(rows[0]["params"])
     merged = dict(cfg)
-    merged.update({k: v for k, v in p.items() if k in cfg})
+    merged.update({k: v for k, v in p.items() if k in cfg.get('optimize', {}).get('grid', {})})
+    if cfg.get('max_hold_days') and merged.get('max_hold_days'):
+        merged['cost_horizon_days'] = merged['max_hold_days']
     return merged
-
-
-def _fee(notional: float, cfg: dict) -> float:
-    return notional * (cfg["fee_bp"] + cfg["slippage_bp"]) / 1e4
 
 
 def _days(a: str, b: str) -> int:
@@ -90,29 +88,45 @@ def rank_value(c: dict, cfg: dict) -> float:
 
 # ---------------------------------------------------------------- 单日
 def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = None,
-            fixture: str | None = None, force: bool = False) -> dict:
+            fixture: str | None = None, force: bool = False, *, books=None, snapshot=None) -> dict:
+    if cfg.get('mode') != 'paper':
+        raise ValueError('只支持模拟账户')
     day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if rows is None and snapshot is None:
+        if fixture:
+            rows = venues.load_fixture(Path(fixture))
+        else:
+            from .realtime import capture
+            snapshot = capture(cfg)
+    # Serialize scheduler and dashboard, including the idempotency check.
+    with store.db:
+        store.db.execute('BEGIN IMMEDIATE')
+        return _settle(cfg, store, day, rows, books, snapshot)
+
+
+def _settle(cfg, store, day, rows, books, snapshot):
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     cfg = active_params(cfg, store)
-    if not force and store.q("SELECT 1 FROM nav WHERE day=?", (day,)):
+    if store.q("SELECT 1 FROM nav WHERE day>=?", (day,)):
         return {"day": day, "status": "skipped", "note": "该日已记账，不重复扣费与计息"}
     store.x("INSERT OR REPLACE INTO runs VALUES(?,?,?,?)", (day, started, "running", ""))
     errors: list[str] = []
 
-    if rows is None:
-        if fixture:
-            rows = venues.load_fixture(Path(fixture))
-        else:
-            rows, errors = venues.fetch_live(cfg)
-    for e in errors:
-        store.log(day, "warn", e)
-    if not rows:
-        store.log(day, "error", "没有可用行情，沿用上一日净值")
-        prev = store.nav_series(1)
-        if prev and not store.q("SELECT 1 FROM nav WHERE day=?", (day,)):
-            store.x("INSERT INTO nav VALUES(?,?,?,?,?,?)",
-                    (day, prev[0]["nav"], prev[0]["cash"], prev[0]["unrealized"],
-                     prev[0]["gross_exposure"], "no_data"))
+    if snapshot is not None:
+        from . import realtime
+        fresh = realtime.settlement_snapshot(snapshot)
+        rows, books = fresh['rows'], fresh['books']
+        if not set(cfg['venues']).issubset(fresh['status']) or not realtime.ready(fresh):
+            errors.append('行情未就绪，逐所报价或深度覆盖率不足 90%，暂缓结算')
+    elif books is not None:
+        rows = [r for r in rows if r.get('age_s', 0) <= 15 and r.get('rate_age_s', 0) <= 150]
+    available = {(r['venue'], r['underlying']) for r in rows}
+    missing = {(p[leg], p['underlying']) for p in store.open_positions()
+               for leg in ('long_venue','short_venue')} - available
+    if not rows or missing:
+        errors.append(f'行情不完整，暂缓结算，缺少持仓腿：{sorted(missing)}')
+    if errors:
+        store.log(day, 'error', errors[0])
         store.x("UPDATE runs SET status='failed', note=? WHERE day=?", ("; ".join(errors), day))
         return {"day": day, "status": "failed", "errors": errors}
 
@@ -152,6 +166,7 @@ def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = 
                 (p["funding_accrued"] + fund, ppnl, p["id"]))
 
     # 2) 平仓：到期或信号衰减
+    remaining = {}  # 本账户本次日结的逐档余量，平仓与随后开仓共用。
     by_u = {c["underlying"]: c for c in cands}
     for p in store.open_positions():
         age = _days(p["entry_day"], day)
@@ -167,15 +182,20 @@ def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = 
             reason = "signal_gone"
         if not reason:
             continue
-        exit_fee = _fee(p["notional"], cfg)
-        cash += p["price_pnl"] - exit_fee
-        realized = p["funding_accrued"] + p["price_pnl"] - p["entry_fee"] - exit_fee
-        store.x("""UPDATE positions SET status='closed', exit_day=?, exit_fee=?,
+        marks = {leg: lookup[p[leg+'_venue'], p['underlying']]['mark'] for leg in ('long', 'short')}
+        legs = execution.match(p, p['notional'], cfg, books, opening=False, marks=marks,
+                               remaining=remaining)
+        if not legs:
+            store.log(day, 'warn', f"{p['underlying']} 深度不足或滑点超限，暂缓双腿平仓")
+            continue
+        exit_fee = sum(f['fee'] for f in legs)
+        pnl = execution.price_pnl(p, legs[0]['mark'], legs[1]['mark'])
+        cash += pnl - exit_fee
+        realized = p["funding_accrued"] + pnl - p["entry_fee"] - exit_fee
+        store.x("""UPDATE positions SET status='closed', exit_day=?, exit_fee=?, price_pnl=?,
                    realized_pnl=?, close_reason=? WHERE id=?""",
-                (day, exit_fee, realized, reason, p["id"]))
-        store.x("INSERT INTO fills VALUES(?,?,?,?,?,?,?,?)",
-                (day, p["id"], "both", p["long_venue"] + "/" + p["short_venue"],
-                 "close", p["notional"], None, exit_fee))
+                (day, exit_fee, pnl, realized, reason, p["id"]))
+        execution.record(store, day, p['id'], 'close', legs)
         store.log(day, "info", f"close {p['underlying']} {p['long_venue']}/{p['short_venue']} "
                                f"{reason} pnl={realized:.2f}")
 
@@ -197,18 +217,22 @@ def run_day(cfg: dict, store, day: str | None = None, rows: list[dict] | None = 
         if (exposure.get(c["long_venue"], 0.0) + notional > capital * cfg["max_venue_pct"]
                 or exposure.get(c["short_venue"], 0.0) + notional > capital * cfg["max_venue_pct"]):
             continue
-        entry_fee = _fee(notional, cfg)
+        legs = execution.match(c, notional, cfg, books, opening=True, remaining=remaining,
+                               marks={'long': c['long_mark'], 'short': c['short_mark']})
+        if not legs:
+            store.log(day, 'warn', f"{c['underlying']} 深度不足或滑点超限，跳过双腿开仓")
+            continue
+        entry_fee = sum(f['fee'] for f in legs)
         cash -= entry_fee
         cur = store.db.execute("""INSERT INTO positions(underlying,long_venue,short_venue,
             notional,entry_day,entry_long_mark,entry_short_mark,entry_fee)
             VALUES(?,?,?,?,?,?,?,?)""",
             (c["underlying"], c["long_venue"], c["short_venue"], notional, day,
-             c["long_mark"], c["short_mark"], entry_fee))
+             legs[0]['mark'], legs[1]['mark'], entry_fee))
         pid = cur.lastrowid
-        store.db.commit()
-        store.x("INSERT INTO fills VALUES(?,?,?,?,?,?,?,?)",
-                (day, pid, "both", c["long_venue"] + "/" + c["short_venue"],
-                 "open", notional, None, entry_fee))
+        pnl = notional * (c['long_mark']/legs[0]['mark'] - c['short_mark']/legs[1]['mark'])
+        store.x('UPDATE positions SET price_pnl=? WHERE id=?', (pnl, pid))
+        execution.record(store, day, pid, 'open', legs)
         open_pos.append({"underlying": c["underlying"], "notional": notional})
         exposure[c["long_venue"]] = exposure.get(c["long_venue"], 0.0) + notional
         exposure[c["short_venue"]] = exposure.get(c["short_venue"], 0.0) + notional

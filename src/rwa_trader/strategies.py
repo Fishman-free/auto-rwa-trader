@@ -1,28 +1,31 @@
-"""策略档案：每个人一套参数口径，各自一个模拟盘账户（data/paper/<id>.db）。
-
-本机器人只有日频公开行情，下面每套都是按研究文档口径做的日频近似，不是原文分钟级回测的复刻。
-owner 是原文作者；口径来源写在 source 字段里。
-"""
+"""日频模拟策略。id 绑定原账户，owner 只为兼容旧接口，看板按 code 展示。"""
 from __future__ import annotations
 
 import json
 from copy import deepcopy
 from pathlib import Path
 
+from .research import references
+
 ROOT = Path(__file__).resolve().parents[2]
 
 # entry_filter:
 #   net        净年化 ≥ 开仓线
 #   gross      毛年化 ≥ 开仓线（不看成本，原文口径）
-#   persistent 净年化 ≥ 开仓线，且过去 14 天同向，至少 min_history_days 天
+#   persistent 净年化 ≥ 开仓线，且共同样本天数、同向比例均达标
 #   weak_week  两周中较弱一周的日均毛费差年化 ≥ 开仓线
 # rank_by: net_apr / gross_apr / weak_week
 STRATEGIES: dict[str, dict] = {
     "ma_netcarry": {
         "owner": "马珠淇",
-        "title": "净 carry 阈值",
-        "note": "跨所资金费差扣掉往返成本后，净年化过线才开仓；净年化跌破平仓线或持有满 14 天退出。",
-        "source": "auto-rwa-trader 默认骨架（W5 自动化口径）",
+        "code": "SIM-01",
+        "title": "净费差双阈值",
+        "note": (
+            "默认按 14 天摊销双腿往返手续费和滑点，净年化达到 8% 才入选，按净年化从高到低开仓。"
+            "净年化低于 2% 或持满 14 天平仓。最多持有 5 个标的，每腿为本金的 10%，单所上限 30%。"
+            "自动调参可改变开平仓阈值、持仓数和期限。"
+        ),
+        "source": "本地编号 · config/config.json、engine.py 和 signals.py；无对应周报回测，所列案例为独立参考。",
         "daily_approx": True,
         "params": {
             "entry_filter": "net", "rank_by": "net_apr",
@@ -33,9 +36,13 @@ STRATEGIES: dict[str, dict] = {
     },
     "yuan_v3b": {
         "owner": "袁泽生、刘承修（第二组）",
-        "title": "W4-G2 v3b：毛 carry 排序，固定 42 天",
-        "note": "全池按毛资金费降序选仓，不看成本门槛；固定持有 42 天；顶档费率、TWAP 零冲击。",
-        "source": "modules/01_screening_correlation/artifacts/reports/W4_G2_REPORT.md（v3b/v3d）",
+        "code": "W4-G2 v3b",
+        "title": "毛费差优先",
+        "note": (
+            "按当日正毛费差年化从高到低开仓，不要求扣费后盈利。每腿为本金的 10%，最多 10 个标的，单所上限 50%。"
+            "持满 42 天平仓；净年化平仓线为 -100%，按默认成本和正毛费差不会触发该线。"
+        ),
+        "source": "第四周第二组 v3b 的日频近似 · 本地每日选仓，不复现分钟分单。",
         "daily_approx": True,
         "params": {
             "entry_filter": "gross", "rank_by": "gross_apr",
@@ -47,9 +54,14 @@ STRATEGIES: dict[str, dict] = {
     },
     "pan_h": {
         "owner": "潘岩",
-        "title": "H：14 天方向一致，7 天预期覆盖成本",
-        "note": "过去 14 天费差方向一致，且预期 7 天的资金费能覆盖往返成本才建仓；已有仓只要继续持有仍划算就不卖，不设固定到期。",
-        "source": "modules/03_funding_forecast/w5_pan/研究报告.md（H 策略）",
+        "code": "H",
+        "title": "费差持续性筛选",
+        "note": (
+            "取此前 30 天内最近 14 个双腿共同报价日，至少 5 天，其中至少 80% 的费差与今日同向。"
+            "将往返成本摊到 7 天，净年化非负才按净年化降序开仓。最多 5 个标的，每腿为本金的 10%，单所上限 30%。"
+            "不设固定期限；净年化转负平仓，同向比例下降本身不触发退出。"
+        ),
+        "source": "第五周 H 历史信号版的日频近似 · 本地不做线性规划和联合压力分配。",
         "daily_approx": True,
         "params": {
             "entry_filter": "persistent", "rank_by": "net_apr",
@@ -62,9 +74,14 @@ STRATEGIES: dict[str, dict] = {
     },
     "chen_s5": {
         "owner": "陈子轩",
-        "title": "S5：每周重扫，按较弱一周的费差排序",
-        "note": "每周重扫一次，用过去两周中较弱一周的日均费差排序，旧仓可续持；500 万档原文年化 7.51%。",
-        "source": "潘岩 W4 组长摘用 · 陈子轩 20261218 扩池重选（L1/S5）",
+        "code": "S5",
+        "title": "弱周费差排序",
+        "note": (
+            "取此前 30 天内最近 14 个双腿共同报价日，至少 5 天。按今日方向分别算最近 7 个样本和此前至多 7 个样本的平均年化费差，"
+            "取较低值，只有一组时用该组。该值达到 5% 且当日净年化为正，才按该值降序开仓。"
+            "最多 3 个标的，每腿为本金的 20%，单所上限 45%。净年化转负或持满 28 天平仓。"
+        ),
+        "source": "第四周 S5 小时账户的日频近似 · 本地每日筛选，不是每周重选。",
         "daily_approx": True,
         "params": {
             "entry_filter": "weak_week", "rank_by": "weak_week",
@@ -81,8 +98,13 @@ ORDER = ["ma_netcarry", "yuan_v3b", "pan_h", "chen_s5"]
 
 def meta(sid: str) -> dict:
     s = STRATEGIES[sid]
-    return {"id": sid, "owner": s["owner"], "title": s["title"], "note": s["note"],
-            "source": s["source"], "daily_approx": s["daily_approx"]}
+    note = (
+        "每日每个标的只选跨所年化费差最大的正向组合，做空高费率腿、做多低费率腿。"
+        + s["note"]
+        + "先平后开，平仓信号看同一标的当日最佳组合；原两腿均有报价但该标的已无候选时也平仓。"
+    )
+    return {"id": sid, "owner": s["owner"], "code": s["code"], "title": s["title"], "note": note,
+            "source": s["source"], "daily_approx": s["daily_approx"], "references": references(sid)}
 
 
 def strategy_cfg(base_cfg: dict, sid: str) -> dict:

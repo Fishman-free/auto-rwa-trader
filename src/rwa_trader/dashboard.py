@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import strategies
+from . import strategies, realtime
 from .engine import active_params, entry_ok, load_config, run_day
 from .store import Store
 
@@ -23,11 +24,14 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
     st = Store(db_path)
     try:
         cfg = active_params(cfg, st)
-        nav = st.nav_series(400)
+        st.db.execute('BEGIN')
+        nav = st.nav_series(-1)
         last = nav[-1] if nav else None
         prev = nav[-2] if len(nav) > 1 else None
-        peak = max((n["nav"] for n in nav), default=0.0)
-        dd = (last["nav"] / peak - 1.0) if last and peak else 0.0
+        peak, dd = cfg['capital_usd'], 0.
+        for n in nav:
+            peak = max(peak, n['nav'])
+            dd = max(dd, 1 - n['nav'] / peak)
         pos = [dict(r) for r in st.q(
             "SELECT * FROM positions WHERE status='open' ORDER BY id DESC")]
         closed = [dict(r) for r in st.q(
@@ -69,6 +73,7 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
             "venues_today": day_venues,
             "nav": nav,
             "positions": pos,
+            "fills": [dict(x) for x in st.q('SELECT f.*,p.underlying FROM fills f JOIN positions p ON p.id=f.position_id ORDER BY f.rowid DESC LIMIT 80')],
             "closed_positions": closed,
             "candidates": cands,
             "optimize_log": opt,
@@ -91,7 +96,7 @@ def strategy_summary(sid: str, base_cfg: dict, data_dir) -> dict:
     st = build_state(path, cfg)
     sm = st["summary"]
     out.update(day=sm["day"], nav=sm["nav"], return_pct=sm["return_pct"],
-               positions=sm["configured_positions"], days=sm["days_recorded"],
+               positions=sm["configured_positions"], days=sm["days_recorded"], max_drawdown_pct=sm['max_drawdown_pct'],
                candidates=sm["candidates_today"], signals_pass=sm.get("signals_pass", 0),
                status="运行中" if (sm["day"] and sm["configured_positions"]) else ("已记账" if sm["day"] else "未运行"))
     return out
@@ -105,6 +110,8 @@ def build_multi_state(data_dir, base_cfg: dict, sid: str) -> dict:
     state["strategy"] = strategies.meta(sid)
     state["strategy_id"] = sid
     state["strategy_options"] = [strategy_summary(s, base_cfg, data_dir) for s in strategies.ORDER]
+    for item in [state['strategy'], *state['strategy_options']]:
+        item.pop('owner', None)
     state["strategy_params"] = {k: cfg[k] for k in (
         "entry_filter", "rank_by", "open_threshold_apr", "close_threshold_apr",
         "max_positions", "max_hold_days", "position_pct", "max_venue_pct",
@@ -168,12 +175,21 @@ main{min-width:0}
 .pick{display:flex;align-items:center;gap:10px}
 .pick label{font:10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3)}
 select{appearance:none;-webkit-appearance:none;background:var(--surface);color:var(--ink);
-  max-width:min(340px,56vw);text-overflow:ellipsis;
+  width:415px;max-width:calc(100vw - 85px);text-overflow:ellipsis;
   border:1px solid var(--line-2);border-radius:3px;padding:6px 26px 6px 9px;font:500 12px/1.2 var(--body);
   cursor:pointer;background-image:linear-gradient(45deg,transparent 50%,var(--ink-3) 50%),linear-gradient(135deg,var(--ink-3) 50%,transparent 50%);
   background-position:calc(100% - 13px) 50%,calc(100% - 9px) 50%;background-size:4px 4px;background-repeat:no-repeat}
 select:hover{border-color:var(--ink)}
-.owner{font:11px/1 var(--mono);color:var(--ink-2);letter-spacing:.04em}
+#live{color:var(--ink-2);font:12px/1.7 var(--mono);margin-bottom:12px}
+#rules{padding:14px 0 18px;border-bottom:1px solid var(--line-2);margin-bottom:20px;line-height:1.8}
+#rules p{margin:5px 0;font-size:14px}
+#strategy-name span,.research summary span{display:inline-block;margin-right:14px;white-space:nowrap}
+@media (min-width:1220px){.research summary span:first-child{min-width:278px}.research summary span:nth-child(2){min-width:100px}}
+summary{cursor:pointer;color:var(--accent);padding:4px 0}
+.research{font-size:13px;overflow-wrap:anywhere;margin:5px 0}
+.research small{color:var(--ink-2);display:block}
+.scroll{max-width:100%;overflow-x:auto;padding-top:5px}
+#t-cmp tr.selected{background:var(--surface);color:var(--accent)}
 .actions{display:flex;gap:8px;align-items:center}
 .btn{border:1px solid var(--line-2);border-radius:3px;padding:7px 12px;font:500 11px/1 var(--mono);
      letter-spacing:.1em;text-transform:uppercase;color:var(--ink-2);white-space:nowrap}
@@ -229,7 +245,9 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
 .note{font:11px/1.6 var(--mono);color:var(--ink-3);margin-top:10px}
 @media (max-width:760px){
   .pick{width:100%}
-  #owner{display:none}
+  .ledger b{font-size:17px}
+  .top .date{flex-wrap:wrap}
+  .top{position:static}
 }
 @media (max-width:1000px){
   .shell{grid-template-columns:1fr}
@@ -271,7 +289,7 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
       <div class="pick">
         <label for="strat">策略</label>
         <select id="strat"></select>
-        <span class="owner" id="owner"></span>
+
       </div>
       <div class="date"><b id="day">—</b><span id="day-meta"></span></div>
       <div class="actions">
@@ -281,58 +299,61 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
     </div>
 
     <div class="content">
+      <div id="live">正在连接公开行情…</div>
+      <div id="rules"><strong id="strategy-name"></strong><p id="strategy-rule"></p>
+        <div id="strategy-source" class="leg"></div><div id="references"></div>
+      </div>
       <section class="pane on" id="p-overview">
         <div class="ledger" id="ledger"></div>
-        <div class="eyebrow">净值曲线</div>
+        <div class="eyebrow">实时持仓 · 盘口中价估值（美元）</div>
+        <div class="scroll"><table id="t-pos"></table></div>
+        <div class="eyebrow">实时信号 · 前 10 项</div>
+        <div class="scroll"><table id="t-top"></table></div>
+        <div class="eyebrow">每日结算净值 · 不含盘中浮动</div>
         <div class="chart-wrap"><canvas id="chart"></canvas><div class="tip" id="tip"></div></div>
-        <div class="cols wide">
-          <div>
-            <div class="eyebrow">当前持仓</div>
-            <table id="t-pos"></table>
-          </div>
-          <div>
-            <div class="eyebrow">今日信号 Top 10</div>
-            <table id="t-top"></table>
-          </div>
-        </div>
-        <div class="eyebrow">今日覆盖</div>
+        <div class="eyebrow">实时覆盖 · 有效费率与盘口 / 订阅合约</div>
         <div class="venues" id="venues"></div>
         <div class="note" id="note"></div>
       </section>
 
       <section class="pane" id="p-compare">
-        <div class="eyebrow">每人的策略各跑一个模拟账户，日频公开行情，同一起点 100,000 美元</div>
-        <h2>策略对比</h2>
-        <table id="t-cmp"></table>
+        <h2>独立模拟账户 · 同一时刻估值</h2>
+        <div class="scroll"><table id="t-cmp"></table></div>
         <div class="note" id="cmp-note"></div>
+        <div class="eyebrow">周报原账户 · 不计入模拟仓</div>
+        <div id="all-research"></div>
       </section>
 
       <section class="pane" id="p-signals">
         <div class="eyebrow" id="sig-eyebrow">全部候选</div>
         <h2>跨所资金费差</h2>
-        <table id="t-sig"></table>
-        <div class="note">毛年化 = 空腿费率 × 日结算次数 减 多腿费率 × 日结算次数，再乘 365。成本 = 四条边的手续费加滑点，按最长持有天数摊薄。净年化小于开仓线不开仓。</div>
+        <div class="scroll"><table id="t-sig"></table></div>
+        <div class="note">日费率按各自结算次数折算。估计净年化按策略预设成本摊销，不是实际收益率。入选只表示通过信号筛选，成交还需满足限仓和双腿深度；滑点为两腿各自相对盘口中价的基点数之和。</div>
+        <div class="eyebrow">各所合约 · 公开费率</div>
+        <div class="scroll"><table id="t-quotes"></table></div>
       </section>
 
       <section class="pane" id="p-positions">
         <div class="eyebrow">未平仓</div>
         <h2>持仓明细</h2>
-        <table id="t-pos2"></table>
+        <div class="scroll"><table id="t-pos2"></table></div>
         <div class="eyebrow">已平仓（近 30 笔）</div>
-        <table id="t-closed2"></table>
+        <div class="scroll"><table id="t-closed2"></table></div>
       </section>
 
       <section class="pane" id="p-trades">
+        <h2>逐腿成交 · 近 80 条</h2>
+        <div class="scroll"><table id="t-fills"></table></div>
+        <div class="note">旧账按原入场价拆腿，单腿费用含原固定滑点；新盘口成交的滑点已计入成交均价，费用仅含手续费。</div>
         <div class="eyebrow">已平仓记录</div>
-        <h2>成交与盈亏</h2>
-        <table id="t-trades"></table>
+        <div class="scroll"><table id="t-trades"></table></div>
       </section>
 
       <section class="pane" id="p-model">
         <div class="eyebrow">当前生效参数</div>
         <h2>参数</h2>
         <dl class="params" id="params"></dl>
-        <div class="eyebrow">自优化一周一次，只有夏普提高 10% 以上才切换</div>
+        <div class="eyebrow" id="opt-note"></div>
         <table id="t-opt"></table>
         <div class="eyebrow">运行记录</div>
         <table id="t-runs"></table>
@@ -367,6 +388,7 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
   PANE = b.dataset.p;
   document.querySelectorAll('#nav button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'p-' + PANE));
+  if (PANE === 'overview' && STATE) drawNav(STATE.nav);
 });
 
 function table(el, head, rows){
@@ -440,32 +462,42 @@ $('#chart').addEventListener('mouseleave', () => { $('#tip').style.display = 'no
 
 /* ---- render ---- */
 function legHtml(l, s){ return '<span class="leg">' + l + '</span> <span class="leg mut">/</span> <span class="leg">' + s + '</span>'; }
-function ageOf(entryDay, day){ return entryDay && day ? Math.round((new Date(day) - new Date(entryDay)) / 86400000) : null; }
+const percent = v => v == null ? '—' : fmt(v,4)+'%';
+const label = s => s.code+' · '+s.title;
+let FRAME = null;
+function research(r){
+  const capital=r.capital===1e8?'1 亿美元':fmt(r.capital/10000,0)+' 万美元';
+  return `<details class="research"><summary><span>${label(r)}</span><span>${capital}</span><span>90 天收益 ${percent(r.return_pct)}</span><span>简单年化 ${percent(r.annual_pct)}</span><span>${r.dd_label} ${percent(r.dd_pct)}</span></summary>${r.rule}<small>${r.period} · ${r.source}</small></details>`;
+}
 
 function render(s){
   STATE = s; const m = s.summary;
-  const st = s.strategy || {owner:'', title:''};
-  $('#owner').textContent = st.title || '';
+  const st = s.strategy;
+  $('#strategy-name').innerHTML = `<span>${label(st)}</span><span>模拟累计收益 ${percent(m.day ? m.return_pct : null)}</span><span>日末最大回撤 ${percent(m.day ? m.max_drawdown_pct : null)}</span>`;
+  $('#strategy-rule').textContent = st.note;
+  $('#strategy-source').textContent = st.source+'　下列为周报历史回测，点击查看规则和来源。';
+  if ($('#references').dataset.sid !== s.strategy_id) {
+    $('#references').innerHTML = st.references.map(research).join('');
+    $('#references').dataset.sid = s.strategy_id;
+  }
   const sel = $('#strat');
   const opts = s.strategy_options || [];
-  if (sel.options.length !== opts.length) {
-    sel.innerHTML = opts.map(o => '<option value="' + o.id + '">' + o.owner + '</option>').join('');
-  }
+  if (!$('#all-research').children.length) $('#all-research').innerHTML = opts.flatMap(o=>o.references).map(research).join('');
+  opts.forEach((o,i) => {
+    const op = sel.options[i] || sel.appendChild(new Option('',o.id));
+    op.textContent = label(o)+(innerWidth<510?'':'　模拟收益 '+percent(o.return_pct)+' / 回撤 '+percent(o.max_drawdown_pct));
+  });
   if (sel.value !== (s.strategy_id || '')) sel.value = s.strategy_id || '';
-  table('#t-cmp', ['策略', '负责人', '口径', '数据日', '天数', '净值', '累计收益', '持仓', '可开 / 候选', '状态'],
+  table('#t-cmp', ['编号与策略','实时净值','浮动盈亏','实时收益','结算净值','结算收益','日末最大回撤','持仓','结算日'],
     opts.map(o => [
-      td('<span class="name">' + o.title + '</span><br><span class="leg mut">' + o.id + '</span>'),
-      td('<span class="leg">' + o.owner + '</span>'),
-      td('<span class="leg mut">' + (o.daily_approx ? '日频近似' : '原文') + '</span>'),
-      td(o.day || '—'), td(o.days || 0), td(fmt(o.nav)),
-      td(o.return_pct == null ? '—' : '<span class="' + sgn(o.return_pct) + '">' + (o.return_pct>=0?'+':'') + fmt(o.return_pct) + '%</span>'),
-      td(o.positions || 0), td((o.signals_pass || 0) + ' / ' + (o.candidates || 0)),
-      td('<span class="chip">' + o.status + '</span>')
+      td(label(o)), td('—'),td('—'),td('—'),td(fmt(o.nav)),td(percent(o.return_pct)),
+      td(percent(o.max_drawdown_pct)),td(o.positions),td(o.day || '—')
     ]));
-  $('#cmp-note').textContent = '点击任意一行或顶部下拉框切换要看的账户。各策略参数（开仓线、持有上限、费率、单仓比例）在“参数与优化”里。';
+  $('#cmp-note').textContent = '点击行查看该账户的规则。日末回撤从初始本金起算，按历次结算净值计算。实时净值用双腿盘口中价估算，不含下次资金费和退出成本。';
   document.querySelectorAll('#t-cmp tr').forEach((tr, i) => {
     if (i === 0 || !opts[i - 1]) return;
     tr.style.cursor = 'pointer';
+    tr.classList.toggle('selected',opts[i-1].id === SID);
     tr.onclick = () => { SID = opts[i - 1].id; localStorage.setItem('rwa-strategy', SID);
       $('#strat').value = SID; load(); };
   });
@@ -481,44 +513,9 @@ function render(s){
   $('#status-text').textContent = job.running ? '正在运行…'
     : (run.status === 'ok' ? '上次运行 ' + (run.started_at || '').slice(5,16).replace('T',' ') + ' UTC' : '尚无运行记录');
 
-  // ledger
-  const exp = m.gross_exposure || 0, cap = m.capital || 1;
-  $('#ledger').innerHTML = [
-    ['净值 USD', fmt(m.nav), '今日 ' + signed(m.daily_pnl)],
-    ['累计收益', (m.return_pct>=0?'+':'') + fmt(m.return_pct) + '%', '本金 ' + fmt(cap,0)],
-    ['现金 USD', fmt(m.cash), '未用资金'],
-    ['浮动盈亏', signed(m.unrealized), '两条腿盯市'],
-    ['总敞口', fmt(exp,0), fmt(exp/cap*100,1) + '% 本金'],
-    ['最大回撤', fmt(m.max_drawdown_pct) + '%', m.configured_positions + ' 个持仓']
-  ].map(([k,v,sub]) => '<div><span>' + k + '</span><b>' + v + '</b><small>' + sub + '</small></div>').join('');
-
   drawNav(s.nav || []);
-
-  const posRows = (s.positions || []).map(p => [
-    td('<span class="name">' + p.underlying + '</span>'),
-    td(legHtml(p.long_venue, p.short_venue)),
-    td(fmt(p.notional, 0)),
-    td(String(ageOf(p.entry_day, m.day)) + ' 天', 'mut'),
-    td('<span class="' + sgn(p.funding_accrued) + '">' + signed(p.funding_accrued) + '</span>'),
-    td('<span class="' + sgn(p.price_pnl) + '">' + signed(p.price_pnl) + '</span>')
-  ]);
-  const PHEAD = ['标的', '多腿 / 空腿', '名义 USD', '持有', '累计资金费', '浮动盈亏'];
-  table('#t-pos', PHEAD, posRows); table('#t-pos2', PHEAD.concat([]), posRows);
-
-  const maxNet = Math.max(0.0001, ...(s.candidates || []).map(c => c.net_apr));
-  const candRow = c => [
-    td('<span class="name">' + c.underlying + '</span>'),
-    td(legHtml(c.long_venue, c.short_venue)),
-    td(pct(c.gross_apr)),
-    td(pct(c.cost_apr), 'mut'),
-    td('<span class="bar" style="width:' + Math.max(2, 54 * c.net_apr / maxNet) + 'px"></span> ' + pct(c.net_apr)),
-    td(fmt(c.basis_bp, 1) + ' bp', 'mut')
-  ];
-  const CHEAD = ['标的', '多腿 / 空腿', '毛利年化', '成本', '净年化', '基差'];
-  const CH2 = CHEAD.concat(['可开']);
-  const candRow2 = c => candRow(c).concat([td(c.pass_entry ? '<span class="chip">是</span>' : '<span class="mut">—</span>')]);
-  table('#t-top', CH2, (s.candidates || []).slice(0, 10).map(candRow2));
-  table('#t-sig', CH2, (s.candidates || []).map(candRow2));
+  table('#t-fills',['日期','标的','仓位','方向','腿','交易所','名义 USD','成交价','费用 USD'],s.fills.map(f=>[
+    td(f.day),td(f.underlying),td(f.position_id),td(f.side==='open'?'开仓':'平仓'),td(({long:'多',short:'空'})[f.leg]||'旧账合计'),td(f.venue),td(fmt(f.notional)),td(fmt(f.mark,5)),td(fmt(f.fee,4))]));
 
   const closedRow = p => [
     td('<span class="name">' + p.underlying + '</span>'),
@@ -537,18 +534,18 @@ function render(s){
   const p = s.params || {};
   const sp = s.strategy_params || {};
   const P = [
-    ['策略', (s.strategy && s.strategy.owner) ? s.strategy.owner + ' · ' + s.strategy.title : '—'],
-    ['开仓口径', sp.entry_filter || '—'],
-    ['排序依据', sp.rank_by || '—'],
+    ['策略', label(st)],
+    ['开仓口径', ({net:'净费差',gross:'毛费差',persistent:'持续同向',weak_week:'弱周费差'})[sp.entry_filter]],
+    ['排序依据', ({net_apr:'净年化',gross_apr:'毛年化',weak_week:'弱周年化'})[sp.rank_by]],
     ['本金 USD', fmt(p.capital_usd, 0)],
-    ['开仓线 净年化', pct(p.open_threshold_apr)],
+    ['开仓线 年化', pct(p.open_threshold_apr)],
     ['平仓线 净年化', pct(p.close_threshold_apr)],
     ['最大持仓', p.max_positions],
     ['最长持有', p.max_hold_days == null ? '不设到期' : (p.max_hold_days + ' 天')],
     ['单仓比例', pct(p.position_pct)],
     ['单所上限', pct(p.max_venue_pct)],
     ['手续费 单边', p.fee_bp + ' bp'],
-    ['滑点 单边', p.slippage_bp + ' bp']
+    ['筛选用单边滑点', p.slippage_bp + ' bp']
   ];
   $('#params').innerHTML = P.map(([k,v]) => '<div><dt>' + k + '</dt><dd>' + v + '</dd></div>').join('');
 
@@ -559,18 +556,56 @@ function render(s){
     (s.runs || []).map(r => [td(r.day), td(r.status === 'ok' ? '<span class="chip">成功</span>' : '<span class="chip">' + r.status + '</span>'),
       td('<span class="leg">' + String(r.started_at || '').slice(5,19).replace('T',' ') + '</span>'), td('<span class="mut">' + (r.note || '') + '</span>')]));
 
-  $('#venues').innerHTML = (s.venues_today || []).map(v => '<span>' + v.venue + ' <b>' + v.n + '</b> 行</span>').join('') || '<span class="mut">—</span>';
-  $('#note').textContent = '净年化按最长持有 ' + p.max_hold_days + ' 天摊薄往返成本；资金费按当日费率线性折算。纸面账户，不下真实订单。';
-  $('#sig-eyebrow').textContent = '数据日 ' + (m.day || '—') + ' · ' + (s.candidates || []).length + ' 个候选';
+  $('#opt-note').textContent = st.code==='SIM-01'?'满 21 个候选日后每 7 天评估一次 · 夏普改善门槛 10%':'本策略锁定参数，不自动调参';
+  $('#note').textContent = '仅模拟交易。每秒估值，按日结算；盘中估值不含下次资金费和退出成本。盘口超 15 秒或费率超 150 秒剔除。';
+  showFrame(FRAME?.strategy_id === SID && Date.now()/1000-FRAME.asof<4 ? FRAME : null);
   $('#logs').textContent = (s.logs || []).map(l => l.day + ' [' + l.level + '] ' + l.msg).join('\n') || '暂无日志';
 }
 
+function showFrame(frame){
+  const a=frame?.account, m=STATE.summary, status=Object.entries(frame?.status || {});
+  const q=frame?.quotes || [], sig=a?.signals || [];
+  $('#live').textContent=frame ? new Date(frame.asof*1000).toLocaleTimeString('zh-CN',{hour12:false})+
+    `　WebSocket ${status.filter(([,v])=>v.ws).length}/${status.length} 所　有效合约 ${q.length}　`+
+    (a.nav==null?'持仓报价不完整或未结算，暂停估值':frame.ready?'每秒估值 · 日频模拟':'行情预热或部分缺失，暂缓结算') : '行情未就绪或连接中断，暂停估值';
+  $('#venues').textContent=status.map(([v,x])=>`${v} 报价 ${x.rows}/${x.targets} · 深度 ${x.books} ${x.error||''}`).join('　');
+  $('#ledger').innerHTML=[['实时净值 USD',fmt(a?.nav),'按中价估算'],['实时收益',percent(a?.return_pct),'本金 '+fmt(m.capital,0)],
+    ['浮动盈亏',signed(a?.unrealized),'两腿合计'],['结算净值',fmt(m.nav),m.day||'未结算'],['现金 USD',fmt(m.cash),'含已结资金费'],
+    ['双腿名义敞口',fmt(m.gross_exposure,0),m.configured_positions+' 个持仓']].map(([k,v,d])=>`<div><span>${k}</span><b>${v}</b><small>${d}</small></div>`).join('');
+  STATE.strategy_options.forEach((o,i)=>{
+    const cells=$('#t-cmp').rows[i+1].cells, b=frame?.comparison[o.id];
+    cells[1].textContent=fmt(b?.nav);cells[2].textContent=signed(b?.unrealized);cells[3].textContent=percent(b?.return_pct);
+  });
+  const pos=(a?.positions||[]).map(p=>[td(p.underlying),td(legHtml(p.long_venue,p.short_venue)),td(fmt(p.notional,0)),
+    td(fmt(p.long_mid,4)),td(fmt(p.short_mid,4)),td(fmt(p.basis_bp,2)),td(signed(p.funding_accrued)),td(signed(p.price_pnl),sgn(p.price_pnl)),td(fmt(p.age_s,1))]);
+  for (const t of ['#t-pos','#t-pos2']) table(t,['标的','多腿 / 空腿','每腿名义','多腿中价','空腿中价','价差 bp','已结资金费','浮动盈亏','延迟 秒'],pos);
+  $('#n-sig').textContent=sig.length;
+  $('#sig-eyebrow').textContent='实时筛选 · '+sig.length+' 个候选 · 每日决策一次';
+  const head=['标的','多腿 / 空腿','多腿日费率','空腿日费率','估计净年化','价差 bp','开仓滑点 bp','手续费 USD','信号'];
+  const rows=sig.map(c=>[td(c.underlying),td(legHtml(c.long_venue,c.short_venue)),td(percent(c.long_daily*100)),td(percent(c.short_daily*100)),td(pct(c.net_apr)),td(fmt(c.basis_bp)),td(c.slip_bp==null?'不可成交':fmt(c.slip_bp)),td(fmt(c.fee)),td(c.pass_entry?'入选':'—')]);
+  table('#t-top',head,rows.slice(0,10));table('#t-sig',head,rows);
+  if (PANE==='signals') table('#t-quotes',['合约','交易所','中价','每次费率','每日次数','费率来源','费率年龄 秒','中价年龄 秒','深度年龄 秒'],q.map(r=>[td(r.symbol),td(r.venue),td(fmt(r.mark,5)),td(fmt(r.rate*100,6)+'%'),td(r.settlements_per_day),td(r.rate_source.toUpperCase()),td(fmt(r.rate_age_s,1)),td(fmt(r.age_s,1)),td(fmt(r.book_age_s,1))]));
+}
+let pending=false;
+async function live(){
+  if(pending || STATE?.strategy_id!==SID) return;
+  pending=true;const id=SID;
+  try{
+    const r=await fetch('/api/live?strategy='+encodeURIComponent(id),{cache:'no-store',signal:AbortSignal.timeout(2500)});
+    if(!r.ok) throw Error();
+    const f=await r.json();
+    if(id===SID && f.strategy_id===STATE.strategy_id){FRAME=f;showFrame(f)}
+  }catch(e){if(id===SID){FRAME=null;showFrame(null)}}finally{pending=false}
+}
 async function load(){
+  const id=SID;
   try {
     const r = await fetch('/api/state' + (SID ? '?strategy=' + encodeURIComponent(SID) : ''), {cache: 'no-store'});
     const s = await r.json();
+    if(id!==SID) return;
     if (s.strategy_id && s.strategy_id !== SID) { SID = s.strategy_id; localStorage.setItem('rwa-strategy', SID); }
     render(s);
+    live();
   } catch (e) { $('#status-text').textContent = '读取失败：' + e; }
 }
 
@@ -582,7 +617,7 @@ $('#refresh').onclick = load;
 $('#run').onclick = async () => {
   const b = $('#run'); b.disabled = true; b.textContent = '运行中…';
   try {
-    const r = await fetch('/api/run' + (SID ? '?strategy=' + encodeURIComponent(SID) : ''), {method: 'POST'});
+    const r = await fetch('/api/run' + (SID ? '?strategy=' + encodeURIComponent(SID) : ''), {method: 'POST',headers:{'X-Paper-Run':'1'}});
     const j = await r.json();
     if (!j.started) { alert(j.reason || '未启动'); }
   } catch (e) { alert('请求失败：' + e); }
@@ -591,19 +626,22 @@ $('#run').onclick = async () => {
     await load();
     const busy = STATE && STATE.job && STATE.job.running;
     if (!busy || Date.now() - t0 > 180000) {
+      const result=STATE?.job?.result;
+      if(result?.status!=='ok') alert(result?.note||result?.error||result?.errors?.join('; ')||'结算未完成');
       clearInterval(timer); b.disabled = false; b.textContent = '运行今日'; await load();
     }
   }, 4000);
 };
 
-load(); setInterval(load, 30000);
+matchMedia('(max-width:509px)').addEventListener('change',()=>{if(STATE) render(STATE)});
+load(); setInterval(load, 30000); setInterval(live,1000);
 </script>
 </body>
 </html>
 """
 
 
-def _start_run(db_path: str | Path, config_path: str | Path | None, sid: str | None = None):
+def _start_run(db_path: str | Path, config_path: str | Path | None, sid: str | None = None, monitor=None):
     """后台线程跑一次 run_day；同一时间只允许一个。"""
     if not _RUN_LOCK.acquire(blocking=False):
         return {"started": False, "reason": "已有一次运行在进行，稍等"}
@@ -616,7 +654,8 @@ def _start_run(db_path: str | Path, config_path: str | Path | None, sid: str | N
                 cfg = strategies.strategy_cfg(cfg, sid)
             st = Store(db_path)
             try:
-                _RUN_STATE["result"] = run_day(cfg, st)
+                snap = monitor.feed.snapshot() if monitor else None
+                _RUN_STATE['result'] = run_day(cfg, st, snapshot=snap)
             finally:
                 st.close()
         except Exception as e:  # 不让线程里的异常吞掉
@@ -630,7 +669,7 @@ def _start_run(db_path: str | Path, config_path: str | Path | None, sid: str | N
 
 
 def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None = None,
-                 data_dir: str | Path | None = None):
+                 data_dir: str | Path | None = None, monitor=None):
     data_dir = data_dir or strategies.data_dir()
     default_sid = "ma_netcarry" if "ma_netcarry" in strategies.STRATEGIES else strategies.ORDER[0]
 
@@ -650,6 +689,18 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
             sid = (q.get("strategy") or [default_sid])[0]
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == '/api/live':
+                frame = monitor.current if monitor else {}
+                if not frame.get('accounts') or time.time() - frame.get('asof', 0) > 4:
+                    self._send(503, json.dumps({'error': frame.get('error', 'waiting')}).encode(), 'application/json')
+                    return
+                if sid not in strategies.ORDER:
+                    sid = default_sid
+                comparison = {k: {key: a[key] for key in ('nav','return_pct','unrealized')}
+                              for k,a in frame['accounts'].items()}
+                value = dict(strategy_id=sid, account=frame['accounts'][sid], comparison=comparison,
+                             **{k:v for k,v in frame.items() if k != 'accounts'})
+                self._send(200, json.dumps(value, allow_nan=False).encode(), 'application/json')
             elif path == "/api/state":
                 body = json.dumps(build_multi_state(data_dir, cfg, sid),
                                   ensure_ascii=False, default=str).encode("utf-8")
@@ -662,8 +713,11 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
             q = parse_qs(u.query)
             sid = (q.get("strategy") or [default_sid])[0]
             if u.path == "/api/run":
-                target = strategies.db_path(sid, data_dir) if sid in strategies.STRATEGIES else db_path
-                body = json.dumps(_start_run(target, config_path, sid),
+                if sid not in strategies.STRATEGIES or self.headers.get('X-Paper-Run') != '1':
+                    self.send_error(400)
+                    return
+                target = strategies.db_path(sid, data_dir)
+                body = json.dumps(_start_run(target, config_path, sid, monitor),
                                   ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             else:
@@ -679,12 +733,15 @@ def serve(db_path: str | Path, port: int = 8788, host: str = "127.0.0.1",
           config_path: str | Path | None = None, data_dir: str | Path | None = None):
     cfg = load_config(config_path)
     data_dir = data_dir or strategies.data_dir()
+    monitor = realtime.Monitor(cfg, data_dir)
     httpd = ThreadingHTTPServer((host, port),
-                                make_handler(db_path, cfg, config_path, data_dir))
+                                make_handler(db_path, cfg, config_path, data_dir, monitor))
     print(f"dashboard: http://{host}:{port}/  (db={db_path})")
     try:
+        monitor.start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
+        monitor.close()
