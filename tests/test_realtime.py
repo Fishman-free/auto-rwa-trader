@@ -53,7 +53,7 @@ def test_cli_rechecks_each_venue_after_account_lock(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(Store, 'q', after_check)
     rc = run_daily.main(['--data-dir', str(tmp_path), '--day', DAY])
     results = json.loads(capsys.readouterr().out)
-    assert [r['status'] for r in results] == ['ok', 'ok', 'ok', 'failed']
+    assert [r['status'] for r in results] == ['ok'] * 3 + ['failed'] * (len(strategies.ORDER)-3)
     assert rc == 1 and snap == original
     st = Store(strategies.db_path(strategies.ORDER[-1], tmp_path))
     assert not st.nav_series() and not st.q('select * from market') and not st.q('select * from fills')

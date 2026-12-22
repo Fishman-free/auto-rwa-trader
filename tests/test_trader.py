@@ -159,6 +159,9 @@ def _seed_history(st, days=25, gross=0.5):
              "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
              (d, "AAA", "bybit", "binance", gross, 0.0, gross, 0.0,
               "AAAUSDT", "AAAUSDT", 100.0, 100.0))
+        for venue, rate in (("bybit", 0.0), ("binance", gross / (365 * 3))):
+            st.x("INSERT INTO market VALUES(?,?,?,?,?,?,?,?)",
+                 (d, venue, "AAA", "AAAUSDT", rate, 3, 100.0, 1e7))
         st.x("INSERT INTO nav VALUES(?,?,?,?,?,?)", (d, 100000.0, 100000.0, 0.0, 0.0, ""))
 
 
@@ -212,7 +215,7 @@ def test_dashboard_state(tmp_path):
 # ---------------------------------------------------------------- 多策略
 def test_strategy_registry_and_cfg():
     from rwa_trader import strategies
-    assert strategies.ORDER == ["ma_netcarry", "yuan_v3b", "pan_h", "chen_s5"]
+    assert strategies.ORDER == ["ma_netcarry", "yuan_v3b", "pan_h", "chen_s5", "f7_p0", "l1", "cr"]
     base = load_config(ROOT / "config" / "config.json")
     a = strategies.strategy_cfg(base, "yuan_v3b")
     b = strategies.strategy_cfg(base, "pan_h")
@@ -295,7 +298,7 @@ def test_multi_state_lists_all_strategies(tmp_path):
     st.close()
     s = build_multi_state(tmp_path, base, "nope")  # 未知 id 回落到默认
     assert s["strategy_id"] == "ma_netcarry"
-    assert len(s["strategy_options"]) == 4
+    assert len(s["strategy_options"]) == 7
     me = [o for o in s["strategy_options"] if o["id"] == "ma_netcarry"][0]
     assert me["day"] == "2026-12-01" and me["nav"] == pytest.approx(99986.0)
     others = [o for o in s["strategy_options"] if o["id"] != "ma_netcarry"]

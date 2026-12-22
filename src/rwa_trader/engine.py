@@ -62,6 +62,8 @@ def entry_ok(c: dict, cfg: dict) -> bool:
     """按策略的开仓口径判断一个候选。"""
     f = cfg.get("entry_filter", "net")
     thr = cfg.get("open_threshold_apr", 0.0)
+    if f == 'two_weeks':
+        return c['history_days'] == 14 and c['weak_week_apr'] > 0 and c['net_apr'] > thr
     if f == "gross":
         return c["gross_apr"] >= thr
     if f == "persistent":
@@ -84,6 +86,14 @@ def rank_value(c: dict, cfg: dict) -> float:
         w = c.get("weak_week_apr")
         return w if w is not None else -9e9
     return c["net_apr"]
+
+
+def review_due(cfg, store, day):
+    interval = cfg.get('review_days', 1)
+    if interval == 1:
+        return True
+    first = store.q('SELECT min(day) FROM nav')[0][0]
+    return not first or _days(first, day) % interval == 0
 
 
 # ---------------------------------------------------------------- 单日
@@ -135,7 +145,9 @@ def _settle(cfg, store, day, rows, books, snapshot):
                 (day, r["venue"], r["underlying"], r["symbol"], r["rate"],
                  r["settlements_per_day"], r["mark"], r.get("volume_usd_24h") or 0.0))
     hist = load_rate_history(store, day)
-    cands = signals.find_candidates(rows, cfg, history=hist)
+    pairs = {}
+    cands = signals.find_candidates(rows, cfg, history=hist, day=day, held=pairs)
+    review = review_due(cfg, store, day)
     for c in cands[:100]:
         store.x("INSERT OR REPLACE INTO candidates(day, underlying, long_venue, short_venue, "
                 "gross_apr, cost_apr, net_apr, basis_bp, long_symbol, short_symbol, long_mark, "
@@ -168,12 +180,24 @@ def _settle(cfg, store, day, rows, books, snapshot):
     # 2) 平仓：到期或信号衰减
     remaining = {}  # 本账户本次日结的逐档余量，平仓与随后开仓共用。
     by_u = {c["underlying"]: c for c in cands}
+    expired = set()
     for p in store.open_positions():
         age = _days(p["entry_day"], day)
         c = by_u.get(p["underlying"])
         reason = None
         if cfg.get("max_hold_days") and age >= cfg["max_hold_days"]:
             reason = "max_hold"
+            if cfg.get('fixed_term'):
+                expired.add(p['underlying'])
+        elif cfg.get('fixed_term') or not review:
+            continue
+        elif cfg.get('entry_filter') == 'two_weeks':
+            held = pairs.get((p['underlying'], p['long_venue'], p['short_venue']))
+            if cfg.get('incremental'):
+                if not held or held['weak_week_apr'] <= cfg['hurdle']:
+                    reason = 'carry_lost'
+            elif not held or held is not c or not entry_ok(held, cfg):
+                reason = 'weekly_exit'
         elif c is not None and c["net_apr"] < cfg["close_threshold_apr"]:
             reason = "signal_faded"
         elif (c is None
@@ -207,7 +231,7 @@ def _settle(cfg, store, day, rows, books, snapshot):
         exposure[p["short_venue"]] = exposure.get(p["short_venue"], 0.0) + p["notional"]
     holds = {p["underlying"] for p in open_pos}
     notional = capital * cfg["position_pct"]
-    pool = [c for c in cands if entry_ok(c, cfg)]
+    pool = [c for c in cands if review and c['underlying'] not in expired and entry_ok(c, cfg)]
     pool.sort(key=lambda c: rank_value(c, cfg), reverse=True)
     for c in pool:
         if len(open_pos) >= cfg["max_positions"]:
@@ -260,87 +284,157 @@ def _settle(cfg, store, day, rows, books, snapshot):
 
 
 # ---------------------------------------------------------------- 自优化
-def _simulate(hist: list[tuple[str, list[dict]]], cfg: dict, p: dict) -> dict:
-    """在历史候选上回放一套参数。费差按建仓日 gross_apr 持续到平仓计；不含价格波动。"""
-    capital = float(cfg["capital_usd"])
-    notional = capital * p["position_pct"]
-    fee_rate = (cfg["fee_bp"] + cfg["slippage_bp"]) / 1e4 * 2  # 两条腿各一边
-    open_: dict[str, dict] = {}
-    rets, trades = [], 0
-    for day, cands in hist:
-        by = {c["underlying"]: c for c in cands}
-        r = 0.0
-        for u in list(open_):
-            pos = open_[u]
-            r += pos["notional"] / capital * pos["gross_apr"] / 365.0
-            age = _days(pos["day"], day)
-            c = by.get(u)
-            mh = p.get("max_hold_days")
-            if (mh and age >= mh) or (c and c["net_apr"] < p.get("close_threshold_apr", 0.0)):
-                cost = pos["notional"] * fee_rate
-                r -= cost / capital
-                trades += 1
-                open_.pop(u)
-        ranked = sorted([c for c in cands if entry_ok(c, p)],
-                        key=lambda c: rank_value(c, p), reverse=True)
-        for c in ranked:
-            if len(open_) >= p["max_positions"]:
+def load_history(store, window_days: int, asof: str = '9999-12-31') -> list:
+    """合并候选、日结和市场日历；预计算每腿日费率、价格与当日候选排序。"""
+    # 仅有费率的预热日不进入回放；有候选或日结的缺价日仍保留并拒绝采纳。
+    days = store.q('''SELECT day FROM candidates WHERE day<=? UNION
+                      SELECT day FROM market WHERE day<=? AND mark>0 UNION
+                      SELECT day FROM nav WHERE day<=? ORDER BY day DESC LIMIT ?''',
+                   (asof, asof, asof, window_days))
+    if not days:
+        return []
+    hist = {r['day']: ({}, []) for r in reversed(days)}
+    bounds = (days[-1]['day'], asof)
+    for r in store.q('SELECT * FROM market WHERE day BETWEEN ? AND ?', bounds):
+        mark, rate, n = r['mark'], r['rate'], r['settlements_per_day']
+        if (mark and mark > 0 and n and n > 0 and rate is not None
+                and math.isfinite(mark) and math.isfinite(rate * n)):
+            hist[r['day']][0][r['underlying'], r['venue']] = (mark, rate * n)
+    for r in store.q('SELECT day, underlying, long_venue, short_venue FROM candidates '
+                     'WHERE day BETWEEN ? AND ?', bounds):
+        market, pool = hist[r['day']]
+        u, lv, sv = r['underlying'], r['long_venue'], r['short_venue']
+        long, short = market.get((u, lv)), market.get((u, sv))
+        gross = (short[1] - long[1]) * 365 if long and short else None
+        pool.append((u, lv, sv, gross))
+    return [(day, market, sorted(pool, key=lambda c: c[3] or 0, reverse=True))
+            for day, (market, pool) in hist.items()]
+
+
+def _simulate(hist: list, cfg: dict, p: dict) -> dict:
+    """SIM-01：固定每腿美元名义，日结先收付资金费再平开；窗口末清仓计费。"""
+    capital = cash = nav = peak = float(cfg['capital_usd'])
+    notional = capital * p['position_pct']
+    limit = capital * p['max_venue_pct']
+    hold = p['max_hold_days']
+
+    def pair_fee(u, lv, sv):
+        return notional * signals.roundtrip_cost_bp(p, lv, sv, u) / 2e4
+
+    def pair_cost(u, lv, sv):
+        return signals.cost_apr(p, hold or p.get('cost_horizon_days') or 14, lv, sv, u)
+
+    positions, exposure, returns = {}, {}, []
+    trades = 0
+    drawdown = 0.
+    error = None
+    for day, market, pool in hist:
+        if not market or any(gross is None for _, _, _, gross in pool):
+            error = f'missing_market:{day}'
+            break
+        last = day == hist[-1][0]
+        gross_by_u = {u: gross for u, _, _, gross in pool}
+        unreal = 0.
+        for u, (opened, lv, sv, lp, sp, fee_u) in list(positions.items()):
+            long, short = market.get((u, lv)), market.get((u, sv))
+            if not long or not short:
+                error = f'missing_leg:{day}:{u}'
                 break
-            if c["underlying"] in open_:
+            cash += notional * (short[1] - long[1])
+            pnl = notional * (long[0] / lp - short[0] / sp)
+            close = ((hold and _days(opened, day) >= hold) or u not in gross_by_u
+                     or gross_by_u[u] - pair_cost(u, lv, sv) < p['close_threshold_apr'])
+            if close or last:
+                cash += pnl - fee_u
+                trades += int(close)  # 不用期末强平凑成交样本
+                del positions[u]
+                for v in (lv, sv):
+                    exposure[v] -= notional
+            else:
+                unreal += pnl
+        if error:
+            break
+        # SIM-01 同组摊销成本一致，毛费差顺序即净费差顺序。
+        for u, lv, sv, gross in pool:
+            if last or len(positions) >= p['max_positions'] or gross - pair_cost(u, lv, sv) < p['open_threshold_apr']:
+                break
+            if u in positions or max(exposure.get(lv, 0), exposure.get(sv, 0)) + notional > limit:
                 continue
-            cost = notional * fee_rate
-            r -= cost / capital
-            open_[c["underlying"]] = {"day": day, "notional": notional,
-                                      "gross_apr": c["gross_apr"]}
-        rets.append(r)
-    if len(rets) < 2:
-        return {"sharpe": 0.0, "total_return": sum(rets), "trades": trades}
-    sd = statistics.pstdev(rets)
-    sharpe = (statistics.fmean(rets) / sd * math.sqrt(365)) if sd > 1e-12 else 0.0
-    return {"sharpe": sharpe, "total_return": sum(rets), "trades": trades}
-
-
-def load_history(store, window_days: int) -> list[tuple[str, list[dict]]]:
-    days = [r["day"] for r in store.q(
-        "SELECT DISTINCT day FROM candidates ORDER BY day DESC LIMIT ?", (window_days,))][::-1]
-    out = []
-    for d in days:
-        rows = store.q("SELECT * FROM candidates WHERE day=? ORDER BY net_apr DESC", (d,))
-        out.append((d, [dict(x) for x in rows]))
-    return out
+            fee_u = pair_fee(u, lv, sv)
+            positions[u] = day, lv, sv, market[u, lv][0], market[u, sv][0], fee_u
+            cash -= fee_u
+            for v in (lv, sv):
+                exposure[v] = exposure.get(v, 0) + notional
+        prev, nav = nav, cash + unreal
+        if not math.isfinite(nav) or nav <= 0:
+            nav, error = prev, f'invalid_nav:{day}'
+            break
+        peak = max(peak, nav)
+        drawdown = max(drawdown, 1 - nav / peak)
+        returns.append(nav / prev - 1)
+    sd = statistics.pstdev(returns) if returns else 0.
+    sharpe = statistics.fmean(returns) / sd * math.sqrt(365) if sd > 1e-12 else 0.
+    return dict(sharpe=sharpe, total_return=nav / capital - 1, max_drawdown=drawdown,
+                trades=trades, error=error)
 
 
 def maybe_optimize(cfg: dict, store, day: str) -> dict | None:
+    """只在时间靠前的训练段选一个组合，后段独立空仓起算，只能否决。"""
     o = cfg["optimize"]
-    days = [r["day"] for r in store.q("SELECT DISTINCT day FROM candidates ORDER BY day")]
-    if len(days) < o["min_history_days"]:
+    if cfg.get('optimize_locked') or not o.get('enabled', True):
         return None
     last = store.q("SELECT day FROM optimize_log ORDER BY day DESC LIMIT 1")
     if last and _days(last[0]["day"], day) < o["every_days"]:
         return None
-    hist = load_history(store, o["window_days"])
-    cur = _simulate(hist, cfg, cfg)
+    days = store.q('SELECT DISTINCT day FROM candidates WHERE day<=? ORDER BY day DESC LIMIT ?',
+                   (day, o['min_history_days']))
+    if len(days) < o['min_history_days']:
+        return None
+    hist = load_history(store, o['window_days'], day)
+    n = max(7, len(hist) // 3)
+    train, validation = hist[:-n], hist[-n:]
+    if len(train) < 2:
+        return None
+    baseline = _simulate(train, cfg, cfg)
     keys = list(o["grid"])
-    best_p, best = dict(cfg), cur
-    for combo in itertools.product(*(o["grid"][k] for k in keys)):
-        p = dict(cfg)
-        p.update(dict(zip(keys, combo)))
-        m = _simulate(hist, cfg, p)
-        if m["trades"] == 0:
-            continue
-        if m["sharpe"] > best["sharpe"] + 1e-9:
-            best_p, best = p, m
-    adopt = bool(best is not cur and best["sharpe"] > cur["sharpe"] * (1 + o["improve_by"]))
-    detail = {"current": cur, "best": best, "grid": o["grid"], "days": len(hist)}
+    best_p, winner = cfg, baseline
+    if not baseline['error']:
+        for combo in itertools.product(*o['grid'].values()):
+            p = {**cfg, **dict(zip(keys, combo))}
+            m = _simulate(train, cfg, p)
+            if (not m['error'] and m['trades'] >= 2 and m['total_return'] > 0
+                    and m['sharpe'] > winner['sharpe'] + 1e-9):
+                best_p, winner = p, m
+
+    cur = _simulate(validation, cfg, cfg)
+    best = _simulate(validation, cfg, best_p) if best_p is not cfg else cur
+    reasons = list(dict.fromkeys(m['error'] for m in (baseline, cur, best) if m['error']))
+    if _days(hist[0][0], hist[-1][0]) != len(hist) - 1:
+        reasons.append('missing_day')
+    if best_p is cfg or winner['sharpe'] <= max(0., baseline['sharpe']) * (1 + o['improve_by']):
+        reasons.append('no_train_improvement')
+    if best['trades'] < 2:
+        reasons.append('validation_trades')
+    if best['total_return'] <= max(0., cur['total_return']):
+        reasons.append('validation_return')
+    if best['sharpe'] <= max(.5, cur['sharpe'] * (1 + o['improve_by'])):
+        reasons.append('validation_sharpe')
+    # 基线空仓时也允许开仓成本造成的小幅回撤，额外回撤至多 5 bp，绝对上限 2%。
+    if best['max_drawdown'] > min(.02, cur['max_drawdown'] + .0005):
+        reasons.append('validation_drawdown')
+    adopt = not reasons
+    chosen = {k: best_p[k] for k in keys}
+    detail = dict(current=cur, best=best, grid=o['grid'], days=len(hist), reasons=reasons,
+                  baseline_params={k: cfg[k] for k in keys},
+                  train=dict(start=train[0][0], end=train[-1][0], baseline=baseline, candidate=winner),
+                  validation=dict(start=validation[0][0], end=validation[-1][0], baseline=cur, candidate=best))
     store.x("INSERT INTO optimize_log VALUES(?,?,?,?,?,?)",
-            (day, json.dumps({k: best_p[k] for k in keys}, ensure_ascii=False),
+            (day, json.dumps(chosen, ensure_ascii=False),
              int(adopt), cur["sharpe"], best["sharpe"],
              json.dumps(detail, ensure_ascii=False)))
     if adopt:
-        store.save_params(day, best_p, "optimizer")
-        store.log(day, "info", f"optimizer adopted: sharpe {cur['sharpe']:.3f} -> "
-                               f"{best['sharpe']:.3f} params={json.dumps({k: best_p[k] for k in keys})}")
-    else:
-        store.log(day, "info", f"optimizer kept current (sharpe {cur['sharpe']:.3f}, "
-                               f"best {best['sharpe']:.3f})")
-    return {"adopted": adopt, "current_sharpe": cur["sharpe"], "best_sharpe": best["sharpe"]}
+        store.save_params(day, chosen, 'optimizer')
+    decision = 'adopted' if adopt else 'kept current: ' + ', '.join(reasons)
+    store.log(day, 'info', f"optimizer {decision}; validation sharpe {cur['sharpe']:.3f} -> "
+                           f"{best['sharpe']:.3f} params={json.dumps(chosen)}")
+    return dict(adopted=adopt, current_sharpe=cur['sharpe'], best_sharpe=best['sharpe'], reasons=reasons)

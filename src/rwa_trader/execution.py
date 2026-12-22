@@ -1,6 +1,8 @@
 """双腿全成或全拒的纸面撮合；数量是标的单位，金额是 USD。"""
 import math
 
+from . import signals
+
 
 def sweep(book, buy, amount, *, quote, sizes=None):
     """开仓按报价币预算扫单；平仓按开仓时的实际标的数量反向扫单。"""
@@ -38,10 +40,11 @@ def match(pair, notional, cfg, books, *, opening, marks, remaining=None):
     pending = {}  # 仅复制本次触及的盘口侧，双腿都通过才提交；盘中估值不扣量。
     for leg in ('long', 'short'):
         venue = pair[leg + '_venue']
+        fee_bp = signals.leg_fee_bp(cfg, venue, pair.get('underlying'))
         qty = None if opening else notional / pair['entry_' + leg + '_mark']
         if books is None:  # only the explicit, offline snapshot path
             fill = dict(mark=marks[leg], notional=notional, slip_bp=cfg['slippage_bp'])
-            cost = cfg['fee_bp'] + cfg['slippage_bp']
+            cost = fee_bp + cfg['slippage_bp']
         else:
             buy = (leg == 'long') == opening
             key = (venue, pair['underlying'], buy)
@@ -51,7 +54,7 @@ def match(pair, notional, cfg, books, *, opening, marks, remaining=None):
                          notional if opening else qty, quote=opening, sizes=pending.get(key))
             if not fill or fill['slip_bp'] > cfg.get('max_slippage_bp', 100):
                 return None
-            cost = cfg['fee_bp']  # VWAP already includes spread + book impact
+            cost = fee_bp  # VWAP already includes spread + book impact
         legs.append(dict(fill, leg=leg, venue=venue, fee=fill['notional'] * cost / 1e4))
     if remaining is not None:
         remaining.update(pending)

@@ -15,6 +15,20 @@
   },
   "fee_bp": 5.0,
   "slippage_bp": 2.0,
+  "venue_fee_bp": {
+    "hyperliquid": 0.9
+  },
+  "venue_symbol_fee_bp": {
+    "hyperliquid:MSTR": 9.0
+  },
+  "margin_leverage": {
+    "default": 10,
+    "SOXL": 5,
+    "SOXS": 5,
+    "TQQQ": 5,
+    "SQQQ": 5
+  },
+  "reserve_pct": 0.0,
   "position_pct": 0.10,
   "max_positions": 5,
   "max_venue_pct": 0.30,

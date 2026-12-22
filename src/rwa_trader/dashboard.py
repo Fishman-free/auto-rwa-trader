@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import strategies, realtime
-from .engine import active_params, entry_ok, load_config, run_day
+from .engine import active_params, entry_ok, load_config, run_day, review_due
 from .store import Store
 
 _RUN_LOCK = threading.Lock()
@@ -40,7 +40,7 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
         cands = [dict(r) for r in st.q(
             "SELECT * FROM candidates WHERE day=? ORDER BY net_apr DESC LIMIT 60", (day,))] if day else []
         for c in cands:
-            c["pass_entry"] = bool(entry_ok(c, cfg))
+            c["pass_entry"] = bool(review_due(cfg, st, day) and entry_ok(c, cfg))
         opt = [dict(r) for r in st.q(
             "SELECT * FROM optimize_log ORDER BY day DESC LIMIT 10")]
         runs = [dict(r) for r in st.q("SELECT * FROM runs ORDER BY day DESC LIMIT 10")]
@@ -62,6 +62,7 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
                 "daily_pnl": ((last["nav"] - prev["nav"]) if last and prev else None),
                 "max_drawdown_pct": dd * 100.0,
                 "days_recorded": len(nav),
+                "candidate_days": st.q('SELECT COUNT(DISTINCT day) FROM candidates')[0][0],
                 "configured_positions": len(pos),
                 "candidates_today": len(cands),
                 "signals_pass": sum(1 for c in cands if c.get("pass_entry")),
@@ -115,7 +116,7 @@ def build_multi_state(data_dir, base_cfg: dict, sid: str) -> dict:
     state["strategy_params"] = {k: cfg[k] for k in (
         "entry_filter", "rank_by", "open_threshold_apr", "close_threshold_apr",
         "max_positions", "max_hold_days", "position_pct", "max_venue_pct",
-        "fee_bp", "slippage_bp") if k in cfg}
+        "fee_bp", "slippage_bp", "review_days", "fixed_term", "incremental") if k in cfg}
     return state
 
 
@@ -175,11 +176,14 @@ main{min-width:0}
 .pick{display:flex;align-items:center;gap:10px}
 .pick label{font:10px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3)}
 select{appearance:none;-webkit-appearance:none;background:var(--surface);color:var(--ink);
-  width:415px;max-width:calc(100vw - 85px);text-overflow:ellipsis;
+  width:510px;max-width:calc(100vw - 85px);text-overflow:ellipsis;
   border:1px solid var(--line-2);border-radius:3px;padding:6px 26px 6px 9px;font:500 12px/1.2 var(--body);
   cursor:pointer;background-image:linear-gradient(45deg,transparent 50%,var(--ink-3) 50%),linear-gradient(135deg,var(--ink-3) 50%,transparent 50%);
   background-position:calc(100% - 13px) 50%,calc(100% - 9px) 50%;background-size:4px 4px;background-repeat:no-repeat}
 select:hover{border-color:var(--ink)}
+#search-ref{background:var(--surface);color:var(--ink);border:1px solid var(--line-2);font:14px var(--body);padding:8px;width:min(100%,350px)}
+#ref-count{color:var(--ink-2);margin-left:10px;font:12px var(--mono)}
+#library .research{border-bottom:1px solid var(--line);padding:7px 0;line-height:1.7}
 #live{color:var(--ink-2);font:12px/1.7 var(--mono);margin-bottom:12px}
 #rules{padding:14px 0 18px;border-bottom:1px solid var(--line-2);margin-bottom:20px;line-height:1.8}
 #rules p{margin:5px 0;font-size:14px}
@@ -272,6 +276,7 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
     <nav id="nav">
       <button data-p="overview" class="on">总览</button>
       <button data-p="compare">策略对比</button>
+      <button data-p="research">研究账户库</button>
       <button data-p="signals">信号 <em id="n-sig"></em></button>
       <button data-p="positions">持仓 <em id="n-pos"></em></button>
       <button data-p="trades">成交</button>
@@ -322,6 +327,13 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
         <div class="note" id="cmp-note"></div>
         <div class="eyebrow">周报原账户 · 不计入模拟仓</div>
         <div id="all-research"></div>
+      </section>
+
+      <section class="pane" id="p-research">
+        <h2>研究账户库</h2>
+        <p class="note">2026-07-02 至 09-29 · 90 天 UTC。历史净利润含闲钱利息，按原始本金计算。不同资金档、模型和成本情景分别列示；这些记录不代表已运行的模拟策略数。点击查看方法和来源。</p>
+        <input id="search-ref" type="search" placeholder="输入账户编号或规则，如 CR_10M" aria-label="检索研究账户"><span id="ref-count"></span>
+        <div id="library"></div>
       </section>
 
       <section class="pane" id="p-signals">
@@ -389,6 +401,7 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
   document.querySelectorAll('#nav button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'p-' + PANE));
   if (PANE === 'overview' && STATE) drawNav(STATE.nav);
+  if (PANE === 'research') loadResearch();
 });
 
 function table(el, head, rows){
@@ -467,7 +480,24 @@ const label = s => s.code+' · '+s.title;
 let FRAME = null;
 function research(r){
   const capital=r.capital===1e8?'1 亿美元':fmt(r.capital/10000,0)+' 万美元';
-  return `<details class="research"><summary><span>${label(r)}</span><span>${capital}</span><span>90 天收益 ${percent(r.return_pct)}</span><span>简单年化 ${percent(r.annual_pct)}</span><span>${r.dd_label} ${percent(r.dd_pct)}</span></summary>${r.rule}<small>${r.period} · ${r.source}</small></details>`;
+  return `<details class="research"><summary><span>${label(r)}</span><span>${capital}</span><span>90 天收益 ${percent(r.return_pct)}</span><span>简单年化 ${percent(r.annual_pct)}</span><span>${r.dd_label} ${percent(r.dd_pct)}</span><span>净利润 $${fmt(r.profit)}</span><span>${r.status||''}</span></summary>${r.rule}<small>${r.period} · ${r.source}</small></details>`;
+}
+
+let archive;
+function filterResearch(){
+  if(!archive) return;
+  const term=$('#search-ref').value.trim().toLowerCase();
+  const matches=archive.filter(r=>[r.code,r.title,r.rule,r.source].join(' ').toLowerCase().includes(term));
+  $('#ref-count').textContent=`${matches.length} / ${archive.length} 个研究账户`;
+  $('#library').innerHTML=matches.map(research).join('') || '没有匹配的账户';
+}
+$('#search-ref').oninput=filterResearch;
+async function loadResearch(){
+  if(archive) return;
+  try {
+    const r=await fetch('/api/research'); if(!r.ok) throw Error();
+    archive=await r.json();filterResearch();
+  } catch { $('#ref-count').textContent='研究库暂不可用，重新进入以重试'; }
 }
 
 function render(s){
@@ -475,17 +505,20 @@ function render(s){
   const st = s.strategy;
   $('#strategy-name').innerHTML = `<span>${label(st)}</span><span>模拟累计收益 ${percent(m.day ? m.return_pct : null)}</span><span>日末最大回撤 ${percent(m.day ? m.max_drawdown_pct : null)}</span>`;
   $('#strategy-rule').textContent = st.note;
-  $('#strategy-source').textContent = st.source+'　下列为周报历史回测，点击查看规则和来源。';
+  $('#strategy-source').textContent = st.source+'　历史回测含闲钱利息，本机模拟不计闲钱利息。点击查看规则和来源。';
   if ($('#references').dataset.sid !== s.strategy_id) {
     $('#references').innerHTML = st.references.map(research).join('');
     $('#references').dataset.sid = s.strategy_id;
   }
   const sel = $('#strat');
   const opts = s.strategy_options || [];
-  if (!$('#all-research').children.length) $('#all-research').innerHTML = opts.flatMap(o=>o.references).map(research).join('');
+  if (!$('#all-research').children.length) $('#all-research').innerHTML = [...new Map(opts.flatMap(o=>o.references).map(r=>[r.code,r])).values()].map(research).join('');
   opts.forEach((o,i) => {
     const op = sel.options[i] || sel.appendChild(new Option('',o.id));
-    op.textContent = label(o)+(innerWidth<510?'':'　模拟收益 '+percent(o.return_pct)+' / 回撤 '+percent(o.max_drawdown_pct));
+    const r=o.benchmark;
+    const stats=r?`历史90天 ${percent(r.return_pct)} / ${r.dd_label} ${percent(r.dd_pct)}`:'无同版回测 · 模拟收益 '+percent(o.return_pct)+' / 回撤 '+percent(o.max_drawdown_pct);
+    op.textContent = (innerWidth<510?o.code:label(o))+'　'+stats;
+    op.title = o.note;
   });
   if (sel.value !== (s.strategy_id || '')) sel.value = s.strategy_id || '';
   table('#t-cmp', ['编号与策略','实时净值','浮动盈亏','实时收益','结算净值','结算收益','日末最大回撤','持仓','结算日'],
@@ -535,11 +568,12 @@ function render(s){
   const sp = s.strategy_params || {};
   const P = [
     ['策略', label(st)],
-    ['开仓口径', ({net:'净费差',gross:'毛费差',persistent:'持续同向',weak_week:'弱周费差'})[sp.entry_filter]],
+    ['开仓口径', ({net:'净费差',gross:'毛费差',persistent:'持续同向',weak_week:'弱周费差',two_weeks:'两周同向且覆盖成本'})[sp.entry_filter]],
     ['排序依据', ({net_apr:'净年化',gross_apr:'毛年化',weak_week:'弱周年化'})[sp.rank_by]],
     ['本金 USD', fmt(p.capital_usd, 0)],
     ['开仓线 年化', pct(p.open_threshold_apr)],
-    ['平仓线 净年化', pct(p.close_threshold_apr)],
+    ['平仓线 净年化', sp.fixed_term?'到期退出':sp.incremental?'弱周年化 ≤ 3.85%':pct(p.close_threshold_apr)],
+    ['决策周期', (sp.review_days||1)+' 天'],
     ['最大持仓', p.max_positions],
     ['最长持有', p.max_hold_days == null ? '不设到期' : (p.max_hold_days + ' 天')],
     ['单仓比例', pct(p.position_pct)],
@@ -556,7 +590,7 @@ function render(s){
     (s.runs || []).map(r => [td(r.day), td(r.status === 'ok' ? '<span class="chip">成功</span>' : '<span class="chip">' + r.status + '</span>'),
       td('<span class="leg">' + String(r.started_at || '').slice(5,19).replace('T',' ') + '</span>'), td('<span class="mut">' + (r.note || '') + '</span>')]));
 
-  $('#opt-note').textContent = st.code==='SIM-01'?'满 21 个候选日后每 7 天评估一次 · 夏普改善门槛 10%':'本策略锁定参数，不自动调参';
+  $('#opt-note').textContent = st.code==='SIM-01'?`已积累 ${m.candidate_days} 个候选日 · 满 21 天后每 7 天评估 · 留出期验证通过才调参`:'本策略锁定参数，作为独立对照';
   $('#note').textContent = '仅模拟交易。每秒估值，按日结算；盘中估值不含下次资金费和退出成本。盘口超 15 秒或费率超 150 秒剔除。';
   showFrame(FRAME?.strategy_id === SID && Date.now()/1000-FRAME.asof<4 ? FRAME : null);
   $('#logs').textContent = (s.logs || []).map(l => l.day + ' [' + l.level + '] ' + l.msg).join('\n') || '暂无日志';
@@ -567,6 +601,7 @@ function showFrame(frame){
   const q=frame?.quotes || [], sig=a?.signals || [];
   $('#live').textContent=frame ? new Date(frame.asof*1000).toLocaleTimeString('zh-CN',{hour12:false})+
     `　WebSocket ${status.filter(([,v])=>v.ws).length}/${status.length} 所　有效合约 ${q.length}　`+
+    `估值 ${Object.values(frame.comparison).filter(x=>x.nav!=null).length}/${STATE.strategy_options.length} 户　`+
     (a.nav==null?'持仓报价不完整或未结算，暂停估值':frame.ready?'每秒估值 · 日频模拟':'行情预热或部分缺失，暂缓结算') : '行情未就绪或连接中断，暂停估值';
   $('#venues').textContent=status.map(([v,x])=>`${v} 报价 ${x.rows}/${x.targets} · 深度 ${x.books} ${x.error||''}`).join('　');
   $('#ledger').innerHTML=[['实时净值 USD',fmt(a?.nav),'按中价估算'],['实时收益',percent(a?.return_pct),'本金 '+fmt(m.capital,0)],
@@ -580,7 +615,7 @@ function showFrame(frame){
     td(fmt(p.long_mid,4)),td(fmt(p.short_mid,4)),td(fmt(p.basis_bp,2)),td(signed(p.funding_accrued)),td(signed(p.price_pnl),sgn(p.price_pnl)),td(fmt(p.age_s,1))]);
   for (const t of ['#t-pos','#t-pos2']) table(t,['标的','多腿 / 空腿','每腿名义','多腿中价','空腿中价','价差 bp','已结资金费','浮动盈亏','延迟 秒'],pos);
   $('#n-sig').textContent=sig.length;
-  $('#sig-eyebrow').textContent='实时筛选 · '+sig.length+' 个候选 · 每日决策一次';
+  $('#sig-eyebrow').textContent='实时筛选 · '+sig.length+' 个候选 · 每 '+(STATE.strategy_params.review_days||1)+' 天决策一次';
   const head=['标的','多腿 / 空腿','多腿日费率','空腿日费率','估计净年化','价差 bp','开仓滑点 bp','手续费 USD','信号'];
   const rows=sig.map(c=>[td(c.underlying),td(legHtml(c.long_venue,c.short_venue)),td(percent(c.long_daily*100)),td(percent(c.short_daily*100)),td(pct(c.net_apr)),td(fmt(c.basis_bp)),td(c.slip_bp==null?'不可成交':fmt(c.slip_bp)),td(fmt(c.fee)),td(c.pass_entry?'入选':'—')]);
   table('#t-top',head,rows.slice(0,10));table('#t-sig',head,rows);
@@ -689,6 +724,12 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
             sid = (q.get("strategy") or [default_sid])[0]
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == '/api/research':
+                catalog = Path(__file__).with_name('catalog.json')
+                if catalog.is_file():
+                    self._send(200, catalog.read_bytes(), 'application/json; charset=utf-8')
+                else:
+                    self.send_error(503)
             elif path == '/api/live':
                 frame = monitor.current if monitor else {}
                 if not frame.get('accounts') or time.time() - frame.get('asof', 0) > 4:
@@ -723,7 +764,7 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
             else:
                 self.send_error(404)
 
-        def log_message(self, *a):  # 静默访问日志
+        def log_message(self, format, *args):  # 静默访问日志
             return
 
     return H

@@ -166,10 +166,11 @@ def main(argv=None) -> int:
         n = 0
         for v, u, s, drows, err in res:
             for d, rate, cnt in drows:
-                st.x("INSERT OR REPLACE INTO market VALUES(?,?,?,?,?,?,?,?)",
-                     (d, v, u, s, rate, float(cnt), 0.0, 0.0))
-                n += 1
-        # 删掉 mark=0 的当日快照以外的东西不管；这里只做插入
+                # 预热记录无价格，不能替换已结算日快照或给回放事后补腿。
+                cur = st.db.execute("INSERT OR IGNORE INTO market SELECT ?,?,?,?,?,?,?,? "
+                                    "WHERE NOT EXISTS (SELECT 1 FROM nav WHERE day=?)",
+                                    (d, v, u, s, rate, float(cnt), 0.0, 0.0, d))
+                n += cur.rowcount
         st.close()
         print(sid, "rows", n)
     return 0

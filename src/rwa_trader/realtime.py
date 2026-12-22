@@ -68,7 +68,8 @@ def _account(cfg, store, rows, lookup, books, day):
     unrealized = sum(p['price_pnl'] for p in pos) if complete else None
     nav = cash + unrealized if cash is not None and unrealized is not None else None
     history = engine.load_rate_history(store, day)
-    candidates = signals.find_candidates(rows, cfg, history)
+    candidates = signals.find_candidates(rows, cfg, history, day=day)
+    review = engine.review_due(cfg, store, day)
     candidates.sort(key=lambda c: engine.rank_value(c, cfg), reverse=True)
     notional = cfg['position_pct'] * cfg['capital_usd']
     for c in candidates:
@@ -76,7 +77,7 @@ def _account(cfg, store, rows, lookup, books, day):
             r = lookup[c[leg + '_venue'], c['underlying']]
             c[leg + '_daily'] = r['rate'] * r['settlements_per_day']
         fills = execution.match(c, notional, cfg, books, opening=True, marks={})
-        c.update(pass_entry=bool(engine.entry_ok(c, cfg)),
+        c.update(pass_entry=bool(review and engine.entry_ok(c, cfg)),
                  slip_bp=sum(f['slip_bp'] for f in fills) if fills else None,
                  fee=sum(f['fee'] for f in fills) if fills else None)
     return dict(nav=nav, cash=cash, unrealized=unrealized, positions=pos, signals=candidates,

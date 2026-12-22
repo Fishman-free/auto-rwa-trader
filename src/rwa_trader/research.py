@@ -12,7 +12,7 @@ def _account(code: str, title: str, capital: int, profit: float, dd_pct: float,
     # 原表 net / profit 已含现金利息。用未舍入的美元净额，不用超现金收益或复合年化。
     return_pct = profit / capital * 100
     return {
-        "code": code, "title": title, "capital": capital,
+        "code": code, "title": title, "capital": capital, "profit": profit,
         "period": "2026-07-02 至 2026-09-29（UTC，90 天）",
         "return_pct": return_pct, "annual_pct": return_pct * 365 / 90,
         "dd_pct": dd_pct, "dd_label": dd_label, "rule": rule,
@@ -34,6 +34,12 @@ _WEEKLY = (
 # 第四周使用原回放的 dm（分钟）或 dh（小时），不取 dd（日末）或固定成交重估。
 # 第五周两个快照的文件均位于 modules/03_funding_forecast/w5_pan/。
 _ACCOUNTS = {
+    "f7_p0": (
+        _account("F7_P0_100M", "历史均值与固定持有", 100_000_000, 949476.7493807375,
+                 0.017601776191356, "按前 14 天普通费差均值确定方向，两周同向，筛选基差与波动，"
+                 "7 天预算扣除往返成本和占资机会成本。固定到期退出，不用预测模型否决。探索账户，收益低于同档现金。",
+                 _W5 + "、register/03-06_impl.md"),
+    ),
     "ma_netcarry": (
         _account(
             "F7_P2_100M", "三日预测过滤新仓", 100_000_000, 966405.8809919952, 0.017601776191356,
@@ -77,6 +83,10 @@ _ACCOUNTS = {
         ),
     ),
 }
+
+
+_ACCOUNTS['cr'] = _ACCOUNTS['ma_netcarry'][1:]
+_ACCOUNTS['l1'] = _ACCOUNTS['chen_s5'][1:]
 
 
 def references(sid: str) -> list[dict]:

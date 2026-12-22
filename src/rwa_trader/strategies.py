@@ -93,7 +93,31 @@ STRATEGIES: dict[str, dict] = {
     },
 }
 
-ORDER = ["ma_netcarry", "yuan_v3b", "pan_h", "chen_s5"]
+_TWO_WEEKS = (
+    "逐一比较各场所组合，要求此前连续 14 个 UTC 日都有两腿费率，两周均与当前方向相同。"
+    "空高费率腿、多低费率腿，当前绝对价差不超过 5%，各腿日成交额至少 20 万美元。"
+    "每个标的只选预估净年化最高的一对，每腿本金的 10%，单所上限 30%，最多 5 组。"
+)
+_HISTORY = dict(entry_filter='two_weeks', rank_by='net_apr', open_threshold_apr=0.,
+                close_threshold_apr=0., max_positions=5, position_pct=.1, max_venue_pct=.3,
+                max_hold_days=None, cost_horizon_days=42, fee_bp=5., slippage_bp=2.,
+                optimize_locked=True, max_basis_bp=500, review_days=7, forecast='weak')
+STRATEGIES.update({
+    'f7_p0': dict(owner='W5', code='F7-P0', title='两周均值固定七日', daily_approx=True,
+                  note=_TWO_WEEKS + '每日按两周平均年化减去 7 天摊销成本和 3.85% 机会成本，正值才开仓。持满 7 天平仓，当天不续开同标的。',
+                  source='第五周 F7_P0 日频近似 · 按每腿名义估算机会成本，不复现小时波动门槛、保证金分配和分批退出。',
+                  params=dict(_HISTORY, forecast='mean', review_days=1, cost_horizon_days=7,
+                              max_hold_days=7, fixed_term=True, hurdle=.0385)),
+    'l1': dict(owner='W4', code='L1', title='弱周费差周选', daily_approx=True,
+               note=_TWO_WEEKS + '自首个结算日起每 7 天重选。较弱一周的年化费差扣除 42 天摊销成本后为正才开仓。复核时原组合落选或预估净费差不再为正则平仓。',
+               source='第四周 L1 日频近似 · 用当日盘口和固定名义替代小时量预算，不复现冻结池及小时波动过滤。',
+               params=dict(_HISTORY, fee_bp=2., slippage_bp=1.)),
+    'cr': dict(owner='W5', code='CR', title='扩池与增量续持', daily_approx=True,
+               note=_TWO_WEEKS + '自首个结算日起每 7 天复核，弱周年化扣除 42 天摊销成本与 3.85% 机会成本后为正才开仓。原组合续持免计往返成本；方向失效、基差超限或弱周年化不高于机会成本时平仓。',
+               source='第五周 CR 日频近似 · 按本地标的池逐对筛选，未复现原池、线性规划、压力约束和尾仓处理。',
+               params=dict(_HISTORY, hurdle=.0385, incremental=True)),
+})
+ORDER = list(STRATEGIES)
 
 
 def meta(sid: str) -> dict:
@@ -103,8 +127,12 @@ def meta(sid: str) -> dict:
         + s["note"]
         + "先平后开，平仓信号看同一标的当日最佳组合；原两腿均有报价但该标的已无候选时也平仓。"
     )
+    if s['params']['entry_filter'] == 'two_weeks':
+        note = s['note']
+    refs = references(sid)
     return {"id": sid, "owner": s["owner"], "code": s["code"], "title": s["title"], "note": note,
-            "source": s["source"], "daily_approx": s["daily_approx"], "references": references(sid)}
+            "benchmark": None if sid == 'ma_netcarry' else refs[0].copy(),
+            "source": s["source"], "daily_approx": s["daily_approx"], "references": refs}
 
 
 def strategy_cfg(base_cfg: dict, sid: str) -> dict:

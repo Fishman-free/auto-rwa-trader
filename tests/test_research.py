@@ -13,6 +13,9 @@ def test_public_strategy_fields_preserve_legacy_identity():
         "yuan_v3b": ("W4-G2 v3b", "袁泽生、刘承修（第二组）", ("毛", "42 天", "-100%")),
         "pan_h": ("H", "潘岩", ("5 天", "80%", "7 天", "不设固定期限")),
         "chen_s5": ("S5", "陈子轩", ("每日", "5 天", "5%", "28 天")),
+        "f7_p0": ("F7-P0", "W5", ("两周平均", "7 天", "3.85%")),
+        "l1": ("L1", "W4", ("较弱一周", "7 天", "42 天")),
+        "cr": ("CR", "W5", ("续持", "42 天", "3.85%")),
     }
     assert strategies.ORDER == list(expected)
     for sid, (code, owner, rules) in expected.items():
