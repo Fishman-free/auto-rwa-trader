@@ -229,10 +229,54 @@ def fourth_week():
                      source, status, float(r["annual"]) * 100, minute=True)
 
 
+def joint_review():
+    pan = "a292faccb7d8536c88b96b6693cd7931c457d855"
+    yuan = "cda9d11d844ff14c593ecea9e48348a1057faf13"
+    path = BASE + "exec01/data/"
+    groups = defaultdict(list)
+    for row in table(pan, path + "daily.csv"):
+        groups[row["id"]].append({**row, "day": row["utc"]})
+    for r in table(pan, path + "main.csv"):
+        code, capital = r["case"], int(r["size"]) * 1_000_000
+        profit = float(r["profit"])
+        verify_days(groups[r["id"]], code, capital, profit)
+        title, rule = {
+            "Income": ("收益版", "先复核旧仓，新增按扣成本后的单位占资日收益排序，须跑赢现金。计划占资不超过本金与净值较低者的 65%。"),
+            "Protected": ("保护版", "新仓要求过去 14 天至少 90% 的分钟双腿可同步下单。计划快损预算 0.6%，增仓按 0.8% 复核，超限要求减仓。"),
+        }[r["trial"]]
+        status = ["第一组联测基准，已核逐日账", f"50% 跳变快损 {float(r['fast50_pct']):.2f}%"]
+        yield record(code, title, capital, profit, float(r["dd_hour"]), rule,
+                     f"第五周 · {pan[:8]} · exec01/data/main.csv", status, r["annual_pct"])
+
+    path = "modules/01_screening_correlation/artifacts/reports/"
+    gaps = {int(r["capital_M"]): int(r["days_over_equity"]) for r in
+            table(yuan, path + "W5_venue_rules/im_at_allowed_leverage.csv")}
+    for r in table(yuan, path + "W5_rerun/summary.csv"):
+        cap, fee, size = float(r["cap"]), r["fee"], int(r["capital_M"])
+        if (cap, fee) == (0.08, "venue"):
+            continue  # 该组合不在周三增补包内
+        require(cap in (0.08, 0.25) and fee in ("venue", "used"), "第二组版本")
+        base = cap == 0.25 and fee == "used"
+        code = f"G2_cap{cap*100:.0f}_{'实际费率' if fee == 'venue' else '3bp'}_{size}M"
+        rule = f"按初始本金的 {cap:.0%} 限仓。" + (
+            "HL 按 MSTR 9 bp、其余 0.9 bp 重新选仓并成交，非固定成交重估；历史费率仅有抽样。"
+            if fee == "venue" else "HL 每腿按 3 bp 计费，特殊结算计入资金费。")
+        profit = math.fsum(float(r[k]) for k in ("funding", "basis", "interest")) - float(r["fees"]) - float(r["impact"])
+        status = ["第二组联测基准" if base else "第二组单列对照", "期末有残仓",
+                  f"分钟回撤估计 {float(r['dd_min_est_pct']):.2f}%"]
+        if base:
+            status.append(f"按允许杠杆重估，保证金超过权益 {gaps[size]} 天")
+        yield record(code, f"限仓 {cap:.0%} · {'逐合约费率' if fee == 'venue' else '3 bp'}",
+                     size * 1_000_000, profit, float(r["dd_hour_pct"]), rule,
+                     f"第五周 · {yuan[:8]} · W5_rerun/summary.csv", status, r["annual_pct"])
+
+
 def build():
     main, growth, old = list(fifth_week()), list(fifth_week(True)), list(fourth_week())
     require((len(main), len(growth), len(old)) == (476, 12, 10), "账户数")
-    rows = main + growth + old
+    joint = list(joint_review())
+    require(len(joint) == 20, "周三联测账户数")
+    rows = joint + main + growth + old
     require(len(set(r["code"] for r in rows)) == len(rows), "账户编号重复")
     return rows
 

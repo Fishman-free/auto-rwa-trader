@@ -11,7 +11,17 @@ def test_original_replay_catalog():
     assert CATALOG.is_file(), "缺少研究账户目录"
     rows = json.loads(CATALOG.read_text(encoding="utf-8"))
     by_code = {r["code"]: r for r in rows}
-    assert len(rows) == len(by_code) == 498
+    assert len(rows) == len(by_code) == 518
+    for size in (5, 10, 50, 100):
+        for prefix in ("Income", "Protected", "G2_cap25_3bp", "G2_cap25_实际费率", "G2_cap8_3bp"):
+            r = by_code[f"{prefix}_{size}M"]
+            assert ("cda9d11d" if prefix.startswith("G2") else "a292facc") in r["source"]
+            assert ("单列对照" if prefix in ("G2_cap25_实际费率", "G2_cap8_3bp") else "联测基准") in r["status"]
+    assert "25 天" in by_code["G2_cap25_3bp_5M"]["status"]
+    assert "31 天" in by_code["G2_cap25_3bp_10M"]["status"]
+    assert "重新选仓" in by_code["G2_cap25_实际费率_100M"]["rule"]
+    assert round(by_code["G2_cap25_实际费率_100M"]["annual_pct"], 4) == 3.9332
+    assert round(by_code["Income_100M"]["profit"], 2) == 1343251.15
     pins = {"c5a5a4f6": 476, "c7656b02": 12, "5d947b72": 6, "dcfa76fd": 4}
     assert Counter(pin for r in rows for pin in pins if pin in r["source"]) == pins
     for code, r in by_code.items():
