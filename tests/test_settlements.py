@@ -77,6 +77,32 @@ def test_engine_live_preflight_retry_and_idempotence(account, monkeypatch):
     assert account.open_positions()[0]['funding_accrued'] == 16
 
 
+def test_history_wait_expires_snapshot_before_posting(account, monkeypatch):
+    from rwa_trader import engine, strategies, settlements, realtime
+
+    clock = [100.0]
+    monkeypatch.setattr(realtime.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(settlements, '_window', lambda *args: (PREV, T, T+32*H))
+
+    def slow_history(*args, **kwargs):
+        clock[0] += 8
+        return events(*args)
+
+    monkeypatch.setattr(settlements, 'fetch_history', slow_history)
+    cfg = strategies.strategy_cfg(engine.load_config(), 'ma_netcarry')
+    cfg.update(venues=['bybit', 'bitget'], optimize={'enabled': False})
+    account.x('UPDATE positions SET entry_long_mark=100,entry_short_mark=100')
+    snap = dict(captured=clock[0], rows=[dict(r, mark=100., volume_usd_24h=1e7,
+                age_s=0, rate_age_s=0) for r in ROWS],
+                books={(v, 'ABC'): dict(age_s=0, bids=[], asks=[]) for v in cfg['venues']},
+                status={v: dict(targets=1, ws=True) for v in cfg['venues']})
+    result = engine.run_day(cfg, account, DAY, snapshot=snap)
+    assert result['status'] == 'failed' and clock[0] == 116
+    assert not account.q('SELECT * FROM funding_ledger')
+    assert not account.q('SELECT * FROM market WHERE day=?', (DAY,))
+    assert account.nav_series(1)[0]['day'] == PREV
+
+
 @pytest.mark.parametrize('reverse,expected', [(False, 16), (True, -16)])
 def test_prepare_both_directions_from_last_success(account, reverse, expected):
     from rwa_trader import settlements

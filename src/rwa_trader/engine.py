@@ -127,25 +127,33 @@ def _settle(cfg, store, day, rows, books, snapshot):
     errors: list[str] = []
     plan: dict[int, settlements.Funding] = {}
 
-    if snapshot is not None:
-        from . import realtime
-        fresh = realtime.settlement_snapshot(snapshot)
-        rows, books = fresh['rows'], fresh['books']
-        if not set(cfg['venues']).issubset(fresh['status']) or not realtime.ready(fresh):
-            errors.append('行情未就绪，逐所报价或深度覆盖率不足 90%，暂缓结算')
-    elif books is not None:
-        rows = [r for r in rows if r.get('age_s', 0) <= 15 and r.get('rate_age_s', 0) <= 150]
-    available = {(r['venue'], r['underlying']) for r in rows}
-    missing = {(p[leg], p['underlying']) for p in store.open_positions()
-               for leg in ('long_venue','short_venue')} - available
-    if not rows or missing:
-        errors.append(f'行情不完整，暂缓结算，缺少持仓腿：{sorted(missing)}')
+    required = {(p[leg], p['underlying']) for p in store.open_positions()
+                for leg in ('long_venue', 'short_venue')}
+
+    def checked_market(rows, books):
+        if snapshot is not None:
+            from . import realtime
+            fresh = realtime.settlement_snapshot(snapshot)
+            rows, books = fresh['rows'], fresh['books']
+            if not set(cfg['venues']).issubset(fresh['status']) or not realtime.ready(fresh):
+                errors.append('行情未就绪，逐所报价或深度覆盖率不足 90%，暂缓结算')
+        elif books is not None:
+            rows = [r for r in rows if r.get('age_s', 0) <= 15 and r.get('rate_age_s', 0) <= 150]
+        missing = required - {(r['venue'], r['underlying']) for r in rows}
+        if not rows or missing:
+            errors.append(f'行情不完整，暂缓结算，缺少持仓腿：{sorted(missing)}')
+        return rows, books
+
+    rows, books = checked_market(rows, books)
     if not errors:
         try:
             plan = settlements.prepare_funding(store, day, started, rows,
                                                live=snapshot is not None, proxy=cfg.get('proxy', ''))
         except settlements.FundingDeferred as exc:
             errors.append(str(exc))
+        if snapshot is not None and any(item.start_ms is not None for item in plan.values()):
+            # 历史接口可能耗时超过盘口有效期，写账前按原始采集时钟重新筛选。
+            rows, books = checked_market(rows, books)
     if errors:
         store.log(day, 'error', errors[0])
         store.x("UPDATE runs SET status='failed', note=? WHERE day=?", ("; ".join(errors), day))
