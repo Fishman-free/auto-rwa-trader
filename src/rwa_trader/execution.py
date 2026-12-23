@@ -31,7 +31,8 @@ def sweep(book, buy, amount, *, quote, sizes=None):
         remaining -= price * take if quote else take
         if remaining <= amount * 1e-12:
             vwap = value / qty
-            return dict(mark=vwap, notional=value, slip_bp=abs(vwap / mid - 1) * 1e4)
+            return dict(mark=vwap, notional=value, slip_bp=abs(vwap / mid - 1) * 1e4,
+                        bid=bids[0][0], ask=asks[0][0], book_age_s=book['age_s'])
     return None
 
 
@@ -63,8 +64,12 @@ def match(pair, notional, cfg, books, *, opening, marks, remaining=None):
 
 def record(store, day, pid, action, legs):
     for f in legs:
+        key = (day, pid, f['leg'], f['venue'], action)
         store.x('INSERT INTO fills VALUES(?,?,?,?,?,?,?,?)',
-                (day, pid, f['leg'], f['venue'], action, f['notional'], f['mark'], f['fee']))
+                key + (f['notional'], f['mark'], f['fee']))
+        # 同一事务附记扫单用的原始盘口；离线模型无盘口，不以估值价代填。
+        store.x('INSERT INTO fill_quotes VALUES(?,?,?,?,?,?,?,?)',
+                key + (f.get('bid'), f.get('ask'), f.get('book_age_s')))
         store.log(day, 'info', f"#{pid} {action} {f['leg']} {f['venue']} "
                   f"均价 {f['mark']:.6f} 单腿成本 {f['fee']:.4f} 滑点 {f['slip_bp']:.3f} bp")
 

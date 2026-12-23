@@ -232,6 +232,34 @@ def fourth_week():
 def joint_review():
     pan = "a292faccb7d8536c88b96b6693cd7931c457d855"
     yuan = "cda9d11d844ff14c593ecea9e48348a1057faf13"
+    risk_pin = "d12a9d66018570342a57f73024ded3ccdb9d83eb"
+    risks = {(r["version"], int(r["capital_M"])): r for r in
+             table(risk_pin, "modules/05_position_risk/w5_joint/risk_table.csv")}
+
+    def review(version, size, account):
+        risk = risks[version, size]
+        check(risk["annual_pct"], account["annual_pct"], version, .000051)
+        check(risk["dd_hour_pct"], account.get("dd_hour", account.get("dd_hour_pct")), version, .000051)
+        fast, venue = float(risk["fast50_pct"]), float(risk["venue_pct"])
+        passed = max(float(risk["dd_hour_pct"]), fast) <= 1
+        require(str(passed) == risk["pass_main"], version)
+        flags = ["小时回撤及快损两项通过" if passed else "小时回撤与快损联合判定未通过",
+                 f"50% 同向跳变快损 {fast:.4f}%", f"最坏单所 {venue:.4f}%（披露项）",
+                 f"日末回撤 {risk['dd_day_pct']}%", f"分钟估计 {risk['dd_min_est_pct']}%" +
+                 ("（超 1%）" if risk["minute_over1"] == "True" else "")]
+        if version == "第二组基准":
+            flags.append("日末持仓可能低估压力峰值")
+            flags.append(f"超限名义占比 {float(risk['over_allowed_lev_notional_pct']):.2f}%")
+            total = int(risk["margin_short_days"])
+            flags.append(f"按允许杠杆重估缺口：仅永续 {gaps[size]} 天，含现货 {total} 天")
+            flags.append("不可实现，不参与比较" if total else "仍有杠杆超限，仅作历史对照")
+        else:
+            check(account["fast50_pct"], fast, version, .000051)
+            check(account["venue_pct"], venue, version, .000051)
+            if int(risk["margin_short_days"]):
+                flags.append(f"原模拟账有 {risk['margin_short_days']} 天保证金缺口")
+        return flags
+
     path = BASE + "exec01/data/"
     groups = defaultdict(list)
     for row in table(pan, path + "daily.csv"):
@@ -244,9 +272,9 @@ def joint_review():
             "Income": ("收益版", "先复核旧仓，新增按扣成本后的单位占资日收益排序，须跑赢现金。计划占资不超过本金与净值较低者的 65%。"),
             "Protected": ("保护版", "新仓要求过去 14 天至少 90% 的分钟双腿可同步下单。计划快损预算 0.6%，增仓按 0.8% 复核，超限要求减仓。"),
         }[r["trial"]]
-        status = ["第一组联测基准，已核逐日账", f"50% 跳变快损 {float(r['fast50_pct']):.2f}%"]
+        status = ["第一组联测基准，已核逐日账", *review(r["trial"], int(r["size"]), r)]
         yield record(code, title, capital, profit, float(r["dd_hour"]), rule,
-                     f"第五周 · {pan[:8]} · exec01/data/main.csv", status, r["annual_pct"])
+                     f"第五周 · {pan[:8]} · exec01/data/main.csv · 风险 {risk_pin[:8]}", status, r["annual_pct"])
 
     path = "modules/01_screening_correlation/artifacts/reports/"
     gaps = {int(r["capital_M"]): int(r["days_over_equity"]) for r in
@@ -262,13 +290,16 @@ def joint_review():
             "HL 按 MSTR 9 bp、其余 0.9 bp 重新选仓并成交，非固定成交重估；历史费率仅有抽样。"
             if fee == "venue" else "HL 每腿按 3 bp 计费，特殊结算计入资金费。")
         profit = math.fsum(float(r[k]) for k in ("funding", "basis", "interest")) - float(r["fees"]) - float(r["impact"])
-        status = ["第二组联测基准" if base else "第二组单列对照", "期末有残仓",
-                  f"分钟回撤估计 {float(r['dd_min_est_pct']):.2f}%"]
+        status = ["第二组联测基准" if base else "第二组单列对照", "期末有残仓"]
+        source = f"第五周 · {yuan[:8]} · W5_rerun/summary.csv"
         if base:
-            status.append(f"按允许杠杆重估，保证金超过权益 {gaps[size]} 天")
+            status.extend(review("第二组基准", size, r))
+            source += f" · 风险 {risk_pin[:8]}"
+        else:
+            status.append(f"分钟回撤估计 {float(r['dd_min_est_pct']):.2f}%")
         yield record(code, f"限仓 {cap:.0%} · {'逐合约费率' if fee == 'venue' else '3 bp'}",
                      size * 1_000_000, profit, float(r["dd_hour_pct"]), rule,
-                     f"第五周 · {yuan[:8]} · W5_rerun/summary.csv", status, r["annual_pct"])
+                     source, status, r["annual_pct"])
 
 
 def build():

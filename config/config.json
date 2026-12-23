@@ -29,6 +29,10 @@
     "SQQQ": 5
   },
   "reserve_pct": 0.0,
+  "sim01_risk": {
+    "max_fast50_pct": 0.01,
+    "max_drawdown": 0.01
+  },
   "position_pct": 0.10,
   "max_positions": 5,
   "max_venue_pct": 0.30,

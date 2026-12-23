@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS positions(id INTEGER PRIMARY KEY AUTOINCREMENT,
     price_pnl REAL DEFAULT 0, realized_pnl REAL DEFAULT 0, close_reason TEXT);
 CREATE TABLE IF NOT EXISTS fills(day TEXT, position_id INTEGER, leg TEXT, venue TEXT,
     side TEXT, notional REAL, mark REAL, fee REAL);
+CREATE TABLE IF NOT EXISTS fill_quotes(day TEXT, position_id INTEGER, leg TEXT, venue TEXT,
+    side TEXT, bid REAL, ask REAL, book_age_s REAL,
+    PRIMARY KEY(day, position_id, leg, venue, side));
+CREATE TABLE IF NOT EXISTS funding_ledger(day TEXT NOT NULL, position_id INTEGER NOT NULL,
+    amount REAL NOT NULL, source TEXT NOT NULL, start_ms INTEGER, end_ms INTEGER,
+    events_json TEXT NOT NULL, PRIMARY KEY(day, position_id));
 CREATE TABLE IF NOT EXISTS nav(day TEXT PRIMARY KEY, nav REAL, cash REAL,
     unrealized REAL, gross_exposure REAL, note TEXT);
 CREATE TABLE IF NOT EXISTS params(day TEXT PRIMARY KEY, params TEXT, source TEXT);
@@ -75,6 +81,16 @@ class Store:
 
     def open_positions(self):
         return [dict(r) for r in self.q("SELECT * FROM positions WHERE status='open'")]
+
+    def record_funding(self, day, plan):
+        """只在日结事务内追加逐仓明细（含零额）；提交与回滚由引擎统一处理。"""
+        if not self.db.in_transaction:
+            raise RuntimeError('资金费明细必须与日结共用事务')
+        self.db.executemany(
+            'INSERT INTO funding_ledger(day,position_id,amount,source,start_ms,end_ms,events_json) '
+            'VALUES(?,?,?,?,?,?,?)',
+            [(day, pid, item.amount, item.source, item.start_ms, item.end_ms,
+              json.dumps(item.events, default=str, allow_nan=False)) for pid, item in plan.items()])
 
     def nav_series(self, limit: int = 400):
         return [dict(r) for r in self.q(

@@ -44,8 +44,10 @@
 SIM-01 是独立本地策略，其余六套是原研究的纸面近似。F7-P0、L1、CR 要求最近连续 14 个 UTC 日双腿费率完整、当日同向、两腿日成交额均不低于 20 万美元且绝对基差不超过 5%，在全部合格组合中逐标的择优。周频从本账户首个结算日起算，持仓每天照常记账。没有满足条件的组合可保持空仓。
 「研究账户库」按编号搜索原样本的本金、含息利润、累计收益、简单年化与回撤。研究中的资金档、费用情景和模型对照并非新增策略。运行账户独立记账，不继承研究收益，也不计闲钱利息。
 
-第五周周三联测新增 20 个研究账户，合计 518 个。搜索 Income、Protected（a292facc）或 G2_cap25_3bp（cda9d11d）查看四档基准。G2_cap25_实际费率、G2_cap8_3bp 单列对照。1 亿美元档固定成交改费为 4.12%，重新选仓后为 3.93%，目录采用后者。第二组小两档的保证金不足天数是对原持仓的事后重估，收益未按强制减仓重跑。这些研究记录不改变模拟盘下单规则。
-共用的基础配置在 `config/config.json`，各策略只覆盖表中列出的参数；除 ma_netcarry 外其余策略锁定自优化，避免网格改掉原文口径。
+研究目录合计 518 个账户。搜索 Income、Protected（a292facc）或 G2_cap25_3bp（cda9d11d）查看四档基准。G2_cap25_实际费率、G2_cap8_3bp 单列对照。风险判定按小时最大回撤和 50% 同向跳变快损分别不超过 1%，分钟估计、日末回撤和最坏单所另列。第二组以日末持仓估算压力，可能低估盘中风险。目录分列仅永续与含现货的占资缺口；小两档不可实现，不参与比较，大两档虽无总量缺口仍有逐腿杠杆超限。目录更新不改变模拟盘下单规则。
+SIM-01 的新开仓和调参回放执行组合限额。按 `margin_leverage` 估算保证金，分别汇总全体标的上涨、下跌 50% 时不利腿的保证金，缺维持率按全部触发，不抵销盈利腿。取较大值，最多占初始本金 1%。按剩余额度缩仓或拒开，超限旧仓按原规则退出。已知日结最大回撤超过 1% 时停开；没有小时净值就不判通过。最坏单所保证金仅披露，原单所名义上限另行执行。日志 `SIM-01 risk` 的比例为小数。
+
+共用的基础配置在 `config/config.json`；除 ma_netcarry 外其余策略锁定自优化，避免网格改掉原文口径。
 
     python scripts/run_daily.py --list              # 列出策略
     python scripts/run_daily.py                     # 全部策略各跑一次
@@ -66,7 +68,7 @@ SIM-01 是独立本地策略，其余六套是原研究的纸面近似。F7-P0�
    - 开仓：按策略过滤和排序，受最大持仓数、单仓比例、单所上限约束；
    - `execution.py` 开仓按金额、平仓按原数量扫单，双腿全成或全拒。逐腿按成交额乘该场所吃单费计费，滑点已含在成交均价里。只有无盘口的离线样例按固定滑点计费；
    - 净值 = 现金 + 浮动盈亏，逐日写 `nav` 表。
-4. **三表导出**（`scripts/export_team_tables.py`）：把任意区间的纸面账导成团队格式的 `trades.csv`、`positions.csv`、`cashflows.csv`、`daily_nav.csv`。资金费按 engine 同一公式从 `market` 表逐日重算（开仓当日不计），基差取日末盯市差分，保证金按 `margin_leverage`（杠杆 ETF 5 倍、其余 10 倍）、备用金按 `reserve_pct`、已部署 = 保证金 + 备用金。用它重跑 `ma_netcarry` 的 12-20 至 12-22，与 `rwa-perp-research` 仓库 `modules/02_funding_mechanism/artifacts/tables/w5_paper_3d` 的四张表逐字节一致：
+4. **三表导出**（`scripts/export_team_tables.py`）：导出 `trades.csv`、`positions.csv`、`cashflows.csv`、`daily_nav.csv`。资金费优先取 `funding_ledger` 的逐仓入账金额（含零），仅旧账缺明细时据 `market` 重建。开仓当日计盯市、不计资金费。`eod_mark` 为结账标记价，`fill_ref_mark` 为撮合盘口中价，缺失留空。保证金按 `margin_leverage`、备用金按 `reserve_pct` 计算。示例：
 
        python scripts/export_team_tables.py --db data/paper/ma_netcarry.db \
            --start 2026-12-20 --end 2026-12-22 --out build/w5_paper_3d --source paper_ma_netcarry
@@ -112,9 +114,9 @@ SIM-01 是独立本地策略，其余六套是原研究的纸面近似。F7-P0�
 ## 口径与边界
 
 - 使用当前可见深度，不外推冲击曲线，不做 TWAP。
-- 日结资金费按快照费率×当日结算次数线性折算，属于近似；
+- 实时纸面日结对 Bybit / Bitget 双向组合逐腿核对公开历史费率，按每腿固定美元名义计算。窗口为（上次成功日结开始时间，本次开始时间]，周期按 UTC 零点对齐。缺期、重复、周期变化或请求失败则整户暂缓，不入部分账。其他组合及离线快照沿用快照费率乘每日次数估算。`funding_source` 区分两种方法；`funding_status` 只指纸面账状态，均无交易所账户回执。`python scripts/settlement_bridge.py --help` 可离线核对原始 JSON。历史账不追改。
   正值费率→空头收，负值→多头收，已在 `signals.py` 固定。
-- 自优化回放只算资金费与费用，不含价格波动（与 paper 记账分开看），采用建仓日费率持续到平仓的假设。
+- 自优化回放按各日行情估计资金费、盯市和费用，不重放逐笔盘口或历史结算事件。
 - 换所之间标记价有基差（候选表 basis_bp），开仓未自动剔除异常基差，实盘前应加过滤。
 - Lighter 从 WS `market_stats` 读取小时费率百分数并除以 100，成交额取 `daily_quote_token_volume`。
 - Hyperliquid 股票/ETF 永续在 `xyz` 子所（符号 `xyz:SOXL` 等），主所另有 PAXG 等少数标的。

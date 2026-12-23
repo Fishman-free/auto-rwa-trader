@@ -17,8 +17,19 @@ def test_original_replay_catalog():
             r = by_code[f"{prefix}_{size}M"]
             assert ("cda9d11d" if prefix.startswith("G2") else "a292facc") in r["source"]
             assert ("单列对照" if prefix in ("G2_cap25_实际费率", "G2_cap8_3bp") else "联测基准") in r["status"]
-    assert "25 天" in by_code["G2_cap25_3bp_5M"]["status"]
-    assert "31 天" in by_code["G2_cap25_3bp_10M"]["status"]
+    for size, perp, total in [(5, 25, 38), (10, 31, 47)]:
+        status = by_code[f"G2_cap25_3bp_{size}M"]["status"]
+        assert f"仅永续 {perp} 天" in status and f"含现货 {total} 天" in status
+        assert "不可实现，不参与比较" in status
+    for size in (50, 100):
+        assert "32.44%" in by_code[f"G2_cap25_3bp_{size}M"]["status"]
+    for size in (5, 10, 50, 100):
+        for name in ("G2_cap25_3bp", "Income", "Protected"):
+            status = by_code[f"{name}_{size}M"]["status"]
+            assert ("两项通过" if name == "Protected" else "未通过") in status
+            assert "最坏单所" in status and "快损" in status and "日末回撤" in status
+    assert "1.1015%" in by_code["Protected_50M"]["status"]
+    assert "5.8277%" in by_code["G2_cap25_3bp_100M"]["status"]
     assert "重新选仓" in by_code["G2_cap25_实际费率_100M"]["rule"]
     assert round(by_code["G2_cap25_实际费率_100M"]["annual_pct"], 4) == 3.9332
     assert round(by_code["Income_100M"]["profit"], 2) == 1343251.15

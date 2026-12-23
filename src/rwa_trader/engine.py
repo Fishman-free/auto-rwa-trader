@@ -9,9 +9,11 @@ import statistics
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import execution, signals, venues
+from . import execution, settlements, signals, venues
+from .risk import PortfolioRisk
 
 ROOT = Path(__file__).resolve().parents[2]
+TUNABLE = {'open_threshold_apr', 'close_threshold_apr', 'max_positions', 'max_hold_days'}
 
 
 # ---------------------------------------------------------------- 配置
@@ -31,7 +33,9 @@ def active_params(cfg: dict, store) -> dict:
         return dict(cfg)
     p = json.loads(rows[0]["params"])
     merged = dict(cfg)
-    merged.update({k: v for k, v in p.items() if k in cfg.get('optimize', {}).get('grid', {})})
+    grid = cfg.get('optimize', {}).get('grid', {})
+    allowed = TUNABLE.intersection(grid) if cfg.get('strategy') == 'ma_netcarry' else grid
+    merged.update({k: v for k, v in p.items() if k in allowed})
     if cfg.get('max_hold_days') and merged.get('max_hold_days'):
         merged['cost_horizon_days'] = merged['max_hold_days']
     return merged
@@ -121,6 +125,7 @@ def _settle(cfg, store, day, rows, books, snapshot):
         return {"day": day, "status": "skipped", "note": "该日已记账，不重复扣费与计息"}
     store.x("INSERT OR REPLACE INTO runs VALUES(?,?,?,?)", (day, started, "running", ""))
     errors: list[str] = []
+    plan: dict[int, settlements.Funding] = {}
 
     if snapshot is not None:
         from . import realtime
@@ -135,6 +140,12 @@ def _settle(cfg, store, day, rows, books, snapshot):
                for leg in ('long_venue','short_venue')} - available
     if not rows or missing:
         errors.append(f'行情不完整，暂缓结算，缺少持仓腿：{sorted(missing)}')
+    if not errors:
+        try:
+            plan = settlements.prepare_funding(store, day, started, rows,
+                                               live=snapshot is not None, proxy=cfg.get('proxy', ''))
+        except settlements.FundingDeferred as exc:
+            errors.append(str(exc))
     if errors:
         store.log(day, 'error', errors[0])
         store.x("UPDATE runs SET status='failed', note=? WHERE day=?", ("; ".join(errors), day))
@@ -163,14 +174,13 @@ def _settle(cfg, store, day, rows, books, snapshot):
     cash = float(prev[0]["cash"]) if prev else capital
 
     # 1) 已持仓：资金费、盯市
+    store.record_funding(day, plan)
     for p in store.open_positions():
         s = lookup.get((p["short_venue"], p["underlying"]))
         l = lookup.get((p["long_venue"], p["underlying"]))
-        fund = 0.0
+        fund = plan[p['id']].amount
         ppnl = p["price_pnl"] or 0.0
         if s and l and p["entry_long_mark"]:
-            fund = p["notional"] * (s["rate"] * s["settlements_per_day"]
-                                    - l["rate"] * l["settlements_per_day"])
             ppnl = (p["notional"] * (l["mark"] / p["entry_long_mark"] - 1.0)
                     + p["notional"] * (1.0 - s["mark"] / p["entry_short_mark"]))
         cash += fund
@@ -225,12 +235,20 @@ def _settle(cfg, store, day, rows, books, snapshot):
 
     # 3) 开仓：净 carry 达标、仓位与单所上限
     open_pos = store.open_positions()
+    risk = PortfolioRisk(cfg) if cfg.get('strategy') == 'ma_netcarry' else None
+    floating = 0.
+    if risk:
+        for r in store.q('SELECT nav FROM nav ORDER BY day'):
+            risk.settle(r['nav'])
     exposure: dict[str, float] = {}
     for p in open_pos:
+        if risk:
+            risk.add(p['underlying'], p['long_venue'], p['short_venue'], p['notional'])
+            floating += p['price_pnl'] or 0.
         exposure[p["long_venue"]] = exposure.get(p["long_venue"], 0.0) + p["notional"]
         exposure[p["short_venue"]] = exposure.get(p["short_venue"], 0.0) + p["notional"]
     holds = {p["underlying"] for p in open_pos}
-    notional = capital * cfg["position_pct"]
+    target = capital * cfg["position_pct"]
     pool = [c for c in cands if review and c['underlying'] not in expired and entry_ok(c, cfg)]
     pool.sort(key=lambda c: rank_value(c, cfg), reverse=True)
     for c in pool:
@@ -238,15 +256,31 @@ def _settle(cfg, store, day, rows, books, snapshot):
             break
         if c["underlying"] in holds:
             continue
+        if risk and not risk.allows(cash + floating):
+            store.log(day, 'warn', 'SIM-01 日结回撤超限，停止新开仓')
+            break
+        notional = risk.size(c['underlying'], target) if risk else target
+        if risk and notional <= 0:
+            store.log(day, 'warn', 'SIM-01 快损预算已用尽，停止新开仓')
+            break
         if (exposure.get(c["long_venue"], 0.0) + notional > capital * cfg["max_venue_pct"]
                 or exposure.get(c["short_venue"], 0.0) + notional > capital * cfg["max_venue_pct"]):
             continue
-        legs = execution.match(c, notional, cfg, books, opening=True, remaining=remaining,
+        # match 只替换触及的盘口侧；试算被拒时不提交其余量。
+        pending = remaining.copy() if risk else remaining
+        legs = execution.match(c, notional, cfg, books, opening=True, remaining=pending,
                                marks={'long': c['long_mark'], 'short': c['short_mark']})
         if not legs:
             store.log(day, 'warn', f"{c['underlying']} 深度不足或滑点超限，跳过双腿开仓")
             continue
         entry_fee = sum(f['fee'] for f in legs)
+        pnl = notional * (c['long_mark']/legs[0]['mark'] - c['short_mark']/legs[1]['mark'])
+        if risk:
+            if not risk.allows(cash - entry_fee + (floating + pnl)):
+                store.log(day, 'warn', f"{c['underlying']} 计入成交成本后日结回撤超限，拒开")
+                continue
+            remaining = pending
+            floating += pnl
         cash -= entry_fee
         cur = store.db.execute("""INSERT INTO positions(underlying,long_venue,short_venue,
             notional,entry_day,entry_long_mark,entry_short_mark,entry_fee)
@@ -254,9 +288,12 @@ def _settle(cfg, store, day, rows, books, snapshot):
             (c["underlying"], c["long_venue"], c["short_venue"], notional, day,
              legs[0]['mark'], legs[1]['mark'], entry_fee))
         pid = cur.lastrowid
-        pnl = notional * (c['long_mark']/legs[0]['mark'] - c['short_mark']/legs[1]['mark'])
         store.x('UPDATE positions SET price_pnl=? WHERE id=?', (pnl, pid))
         execution.record(store, day, pid, 'open', legs)
+        if risk:
+            risk.add(c['underlying'], c['long_venue'], c['short_venue'], notional)
+            if notional < target:
+                store.log(day, 'info', f"{c['underlying']} 快损限仓：每腿 {target:.2f} → {notional:.2f} USD")
         open_pos.append({"underlying": c["underlying"], "notional": notional})
         exposure[c["long_venue"]] = exposure.get(c["long_venue"], 0.0) + notional
         exposure[c["short_venue"]] = exposure.get(c["short_venue"], 0.0) + notional
@@ -277,10 +314,15 @@ def _settle(cfg, store, day, rows, books, snapshot):
     opt = None
     if cfg.get("optimize", {}).get("enabled") and not cfg.get("optimize_locked"):
         opt = maybe_optimize(cfg, store, day)
-    return {"day": day, "status": "ok", "nav": nav, "cash": cash,
-            "unrealized": unreal, "gross_exposure": gross,
-            "open_positions": len(open_pos), "candidates": len(cands),
-            "errors": errors, "optimized": opt}
+    result = {"day": day, "status": "ok", "nav": nav, "cash": cash,
+              "unrealized": unreal, "gross_exposure": gross,
+              "open_positions": len(open_pos), "candidates": len(cands),
+              "errors": errors, "optimized": opt}
+    if risk:
+        risk.settle(nav)
+        result['risk'] = risk.report()
+        store.log(day, 'info', 'SIM-01 risk ' + json.dumps(result['risk']))
+    return result
 
 
 # ---------------------------------------------------------------- 自优化
@@ -312,38 +354,38 @@ def load_history(store, window_days: int, asof: str = '9999-12-31') -> list:
 
 
 def _simulate(hist: list, cfg: dict, p: dict) -> dict:
-    """SIM-01：固定每腿美元名义，日结先收付资金费再平开；窗口末清仓计费。"""
-    capital = cash = nav = peak = float(cfg['capital_usd'])
-    notional = capital * p['position_pct']
-    limit = capital * p['max_venue_pct']
+    """SIM-01：每笔用实际限仓后的名义记账，日结先收付资金费再平开；窗口末清仓计费。"""
+    risk = PortfolioRisk(cfg)  # 训练和留出各自空仓起算，网格不得改变本金、保证金和风险线。
+    capital = cash = nav = risk.capital
+    target = capital * cfg['position_pct']
+    limit = capital * cfg['max_venue_pct']
     hold = p['max_hold_days']
-
-    def pair_fee(u, lv, sv):
-        return notional * signals.roundtrip_cost_bp(p, lv, sv, u) / 2e4
 
     def pair_cost(u, lv, sv):
         return signals.cost_apr(p, hold or p.get('cost_horizon_days') or 14, lv, sv, u)
 
     positions, exposure, returns = {}, {}, []
     trades = 0
-    drawdown = 0.
+    max_fast50 = max_venue = 0.
     error = None
     for day, market, pool in hist:
         if not market or any(gross is None for _, _, _, gross in pool):
             error = f'missing_market:{day}'
             break
         last = day == hist[-1][0]
-        gross_by_u = {u: gross for u, _, _, gross in pool}
+        # 场所和合约费率不同，按净费差选仓，不能按毛费差提前截断。
+        net_by_u = {u: gross - pair_cost(u, lv, sv) for u, lv, sv, gross in pool}
+        risk.reset_positions()
         unreal = 0.
-        for u, (opened, lv, sv, lp, sp, fee_u) in list(positions.items()):
+        for u, (opened, lv, sv, lp, sp, fee_u, notional) in list(positions.items()):
             long, short = market.get((u, lv)), market.get((u, sv))
             if not long or not short:
                 error = f'missing_leg:{day}:{u}'
                 break
             cash += notional * (short[1] - long[1])
             pnl = notional * (long[0] / lp - short[0] / sp)
-            close = ((hold and _days(opened, day) >= hold) or u not in gross_by_u
-                     or gross_by_u[u] - pair_cost(u, lv, sv) < p['close_threshold_apr'])
+            close = ((hold and _days(opened, day) >= hold) or u not in net_by_u
+                     or net_by_u[u] < p['close_threshold_apr'])
             if close or last:
                 cash += pnl - fee_u
                 trades += int(close)  # 不用期末强平凑成交样本
@@ -352,16 +394,24 @@ def _simulate(hist: list, cfg: dict, p: dict) -> dict:
                     exposure[v] -= notional
             else:
                 unreal += pnl
+                risk.add(u, lv, sv, notional)
         if error:
             break
-        # SIM-01 同组摊销成本一致，毛费差顺序即净费差顺序。
-        for u, lv, sv, gross in pool:
-            if last or len(positions) >= p['max_positions'] or gross - pair_cost(u, lv, sv) < p['open_threshold_apr']:
+        for u, lv, sv, _ in sorted(pool, key=lambda c: net_by_u[c[0]], reverse=True):
+            if last or len(positions) >= p['max_positions'] or net_by_u[u] < p['open_threshold_apr']:
                 break
-            if u in positions or max(exposure.get(lv, 0), exposure.get(sv, 0)) + notional > limit:
+            if u in positions:
                 continue
-            fee_u = pair_fee(u, lv, sv)
-            positions[u] = day, lv, sv, market[u, lv][0], market[u, sv][0], fee_u
+            notional = risk.size(u, target)
+            if notional <= 0 or not risk.allows(cash + unreal):
+                break
+            if max(exposure.get(lv, 0), exposure.get(sv, 0)) + notional > limit:
+                continue
+            fee_u = notional * signals.roundtrip_cost_bp(p, lv, sv, u) / 2e4
+            if not risk.allows(cash - fee_u + unreal):
+                continue
+            positions[u] = day, lv, sv, market[u, lv][0], market[u, sv][0], fee_u, notional
+            risk.add(u, lv, sv, notional)
             cash -= fee_u
             for v in (lv, sv):
                 exposure[v] = exposure.get(v, 0) + notional
@@ -369,12 +419,17 @@ def _simulate(hist: list, cfg: dict, p: dict) -> dict:
         if not math.isfinite(nav) or nav <= 0:
             nav, error = prev, f'invalid_nav:{day}'
             break
-        peak = max(peak, nav)
-        drawdown = max(drawdown, 1 - nav / peak)
+        risk.settle(nav)
+        report = risk.report()
+        max_fast50 = max(max_fast50, report['fast50_pct'])
+        max_venue = max(max_venue, report['worst_venue_pct'])
         returns.append(nav / prev - 1)
     sd = statistics.pstdev(returns) if returns else 0.
     sharpe = statistics.fmean(returns) / sd * math.sqrt(365) if sd > 1e-12 else 0.
-    return dict(sharpe=sharpe, total_return=nav / capital - 1, max_drawdown=drawdown,
+    failed = risk.daily_dd > risk.dd_limit or max_fast50 > risk.fast_limit
+    return dict(sharpe=sharpe, total_return=nav / capital - 1, max_drawdown=risk.daily_dd,
+                max_fast50_pct=max_fast50, worst_venue_pct=max_venue, hourly_max_drawdown=None,
+                joint_status='failed' if failed else 'unverified',
                 trades=trades, error=error)
 
 
@@ -396,10 +451,12 @@ def maybe_optimize(cfg: dict, store, day: str) -> dict | None:
     if len(train) < 2:
         return None
     baseline = _simulate(train, cfg, cfg)
-    keys = list(o["grid"])
+    limits = PortfolioRisk(cfg)
+    grid = {k: v for k, v in o['grid'].items() if k in TUNABLE}
+    keys = list(grid)
     best_p, winner = cfg, baseline
     if not baseline['error']:
-        for combo in itertools.product(*o['grid'].values()):
+        for combo in itertools.product(*grid.values()):
             p = {**cfg, **dict(zip(keys, combo))}
             m = _simulate(train, cfg, p)
             if (not m['error'] and m['trades'] >= 2 and m['total_return'] > 0
@@ -419,12 +476,17 @@ def maybe_optimize(cfg: dict, store, day: str) -> dict | None:
         reasons.append('validation_return')
     if best['sharpe'] <= max(.5, cur['sharpe'] * (1 + o['improve_by'])):
         reasons.append('validation_sharpe')
-    # 基线空仓时也允许开仓成本造成的小幅回撤，额外回撤至多 5 bp，绝对上限 2%。
-    if best['max_drawdown'] > min(.02, cur['max_drawdown'] + .0005):
+    # 保留额外回撤至多 5 bp 的独立约束。两段只要已知超限，就不能采纳。
+    if winner['max_drawdown'] > limits.dd_limit:
+        reasons.append('train_drawdown')
+    if best['max_drawdown'] > min(limits.dd_limit, cur['max_drawdown'] + .0005):
         reasons.append('validation_drawdown')
+    for stage, metrics in (('train', winner), ('validation', best)):
+        if metrics['max_fast50_pct'] > limits.fast_limit:
+            reasons.append(stage + '_fast50')
     adopt = not reasons
     chosen = {k: best_p[k] for k in keys}
-    detail = dict(current=cur, best=best, grid=o['grid'], days=len(hist), reasons=reasons,
+    detail = dict(current=cur, best=best, grid=grid, days=len(hist), reasons=reasons,
                   baseline_params={k: cfg[k] for k in keys},
                   train=dict(start=train[0][0], end=train[-1][0], baseline=baseline, candidate=winner),
                   validation=dict(start=validation[0][0], end=validation[-1][0], baseline=cur, candidate=best))
