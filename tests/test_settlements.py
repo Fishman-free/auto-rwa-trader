@@ -98,6 +98,7 @@ def test_history_wait_expires_snapshot_before_posting(account, monkeypatch):
                 status={v: dict(targets=1, ws=True) for v in cfg['venues']})
     result = engine.run_day(cfg, account, DAY, snapshot=snap)
     assert result['status'] == 'failed' and clock[0] == 116
+    assert result['retry_market'] is True
     assert not account.q('SELECT * FROM funding_ledger')
     assert not account.q('SELECT * FROM market WHERE day=?', (DAY,))
     assert account.nav_series(1)[0]['day'] == PREV

@@ -9,6 +9,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 
+def test_reconnect_redetects_local_proxy_without_overriding_config(monkeypatch):
+    from rwa_trader import stream
+    states = iter([False, True])
+    monkeypatch.setattr(stream.venues, '_local_proxy_open', lambda: next(states))
+    feed = stream.Feed({'venues': ['gate'], 'universe': ['MU']})
+    assert feed._connection_proxy() is None
+    assert feed._connection_proxy() == 'http://127.0.0.1:7897'
+    feed.proxy = 'http://localhost:9000'
+    assert feed._connection_proxy() == feed.proxy
+
+
 def test_binance_does_not_publish_rest_seed():
     from rwa_trader import stream
     feed = stream.Feed({'venues': ['binance'], 'universe': ['SOXL']})

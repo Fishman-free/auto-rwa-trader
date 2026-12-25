@@ -20,6 +20,70 @@ BOOKS = {(v, 'MU'): dict(asks=[[100.01, 50], [100.02, 1000]], bids=[[99.99, 200]
          for v in ('binance', 'lighter')}
 
 
+def test_dashboard_gap_not_counted_as_one_day(tmp_path):
+    db = tmp_path/'gap.db'
+    st = Store(db)
+    try:
+        for day, amount in [('2026-12-22', 100000), ('2026-12-25', 100190), ('2026-12-26', 100200)]:
+            st.x('INSERT INTO nav VALUES(?,?,?,?,?,?)', (day, amount, amount, 0, 0, ''))
+            st.db.commit()
+            summary = build_state(db, CFG)['summary']
+            assert summary['daily_pnl'] == (10 if day == '2026-12-26' else None)
+    finally:
+        st.close()
+
+
+def test_cli_retries_expired_market_after_history_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
+    from importlib import import_module
+    cli = import_module('run_daily')
+    monkeypatch.setattr(cli, 'load_config', lambda _: dict(CFG, venues=['binance', 'lighter']))
+    frames = []
+    def snapshot(self):
+        frames.append(len(frames))
+        return dict(captured=realtime.time.monotonic() - (20 if len(frames) == 1 else 0),
+                    rows=[dict(r, rate_age_s=1) for r in ROWS], books=BOOKS,
+                    status={v: dict(ws=True, targets=1, rows=1, books=1) for v in ['binance', 'lighter']})
+    monkeypatch.setattr(stream.Feed, 'start', lambda self: self)
+    monkeypatch.setattr(stream.Feed, 'snapshot', snapshot)
+    # 只在资金费预检成功、随后盘口过期时重试；初检不合格仍拒绝入账。
+    monkeypatch.setattr(cli, 'run_day', lambda *a, **kw: dict(status='failed', retry_market=True)
+                        if len(frames) == 1 else engine.run_day(*a, **kw))
+    assert cli.main(['--strategy', 'ma_netcarry', '--data-dir', str(tmp_path), '--day', DAY]) == 0
+    assert json.loads(capsys.readouterr().out)['status'] == 'ok'
+    assert len(frames) == 2
+
+
+def test_wait_skips_warmup_missing_held_leg(monkeypatch):
+    status = {'gate': dict(ws=True, targets=10, rows=9, books=9)}
+    partial = dict(status=status, rows=[], books={})
+    full = dict(status=status, rows=[dict(venue='gate', underlying='PAXG')], books={('gate','PAXG'): {}})
+    frames = iter([partial, full])
+    monkeypatch.setattr(realtime.time, 'sleep', lambda _: None)
+    assert realtime.wait_ready(SimpleNamespace(snapshot=lambda: next(frames)),
+                               required={('gate', 'PAXG')}) is full
+
+
+def test_cli_fresh_books_per_account_with_one_feed(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
+    from importlib import import_module
+    run_daily = import_module('run_daily')
+    venues = ['binance', 'lighter']
+    monkeypatch.setattr(run_daily, 'load_config', lambda _: dict(CFG, venues=venues))
+    calls = []
+    def snapshot(self):
+        calls.append('snap')
+        return dict(captured=realtime.time.monotonic(), books=BOOKS,
+                    rows=[dict(r, rate_age_s=1) for r in ROWS],
+                    status={v: dict(ws=True, targets=1, rows=1, books=1) for v in venues})
+    monkeypatch.setattr(stream.Feed, 'start', lambda self: calls.append('start') or self)
+    monkeypatch.setattr(stream.Feed, 'snapshot', snapshot)
+    monkeypatch.setattr(stream.Feed, 'close', lambda self: calls.append('close'))
+    assert run_daily.main(['--data-dir', str(tmp_path), '--day', DAY]) == 0
+    assert calls == ['start'] + ['snap'] * len(strategies.ORDER) + ['close']
+    assert all(r['status'] == 'ok' for r in json.loads(capsys.readouterr().out))
+
+
 @pytest.mark.parametrize('clock', ['age_s', 'rate_age_s', 'depth'])
 def test_cli_rechecks_each_venue_after_account_lock(tmp_path, monkeypatch, capsys, clock):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -41,7 +105,8 @@ def test_cli_rechecks_each_venue_after_account_lock(tmp_path, monkeypatch, capsy
                 status={v: dict(ws=True, targets=10, rows=10, books=10) for v in venues})
     original = deepcopy(snap)
     monkeypatch.setattr(run_daily, 'load_config', lambda _: dict(CFG, venues=venues))
-    monkeypatch.setattr(realtime, 'capture', lambda cfg: snap)
+    monkeypatch.setattr(stream.Feed, 'start', lambda self: self)
+    monkeypatch.setattr(stream.Feed, 'snapshot', lambda self: snap)
     now, query = [100], Store.q
     monkeypatch.setattr(realtime.time, 'monotonic', lambda: now[0])
     def after_check(st, sql, args=()):

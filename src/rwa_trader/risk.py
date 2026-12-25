@@ -4,6 +4,14 @@ from __future__ import annotations
 import math
 
 
+def reduction_plan(cfg, positions):
+    if cfg.get('strategy') != 'ma_netcarry' or not cfg.get('sim01_risk', {}).get('reduce_excess'):
+        return {}
+    risk = PortfolioRisk(cfg)
+    margins = {p['id']: p['notional'] / risk.leverage(p['underlying']) for p in positions}
+    return margins if math.fsum(margins.values()) > risk.budget else {}
+
+
 class PortfolioRisk:
     """没有逐腿维持率，±50% 时分别假定全部空腿/多腿触发，不用盈利腿抵销。"""
 

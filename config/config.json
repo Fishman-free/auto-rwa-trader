@@ -30,6 +30,7 @@
   },
   "reserve_pct": 0.0,
   "sim01_risk": {
+    "reduce_excess": true,
     "max_fast50_pct": 0.01,
     "max_drawdown": 0.01
   },

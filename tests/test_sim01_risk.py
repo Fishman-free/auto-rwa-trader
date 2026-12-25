@@ -138,8 +138,63 @@ def test_walk_forward_rejects_known_drawdown_in_either_window(db, dip):
             assert winner['hourly_max_drawdown'] is None and winner['joint_status'] == 'unverified'
 
 
-def test_legacy_overage_no_resize_normal_exit_releases_budget(db):
+def test_old_positions_block_dashboard_entries_until_reduced(tmp_path, request):
+    from rwa_trader import dashboard, realtime
+    db = Store(tmp_path/'old.db')
+    request.addfinalizer(db.close)
     cfg = config()
+    rows = pair('A', .004) + pair('B', .005)
+    engine.run_day(cfg, db, '2026-12-01', rows)
+    db.x('UPDATE positions SET notional=20000')
+    db.db.commit()
+    assert dashboard.build_state(db.path, cfg)['summary']['signals_pass'] == 0
+    quotes = [dict(r, age_s=0) for r in rows]
+    view = realtime._account(cfg, db, quotes, {(r['venue'], r['underlying']): r for r in quotes}, {}, '2026-12-02')
+    assert view['signals'] and not any(s['pass_entry'] for s in view['signals'])
+
+
+def test_sim01_dashboard_describes_actual_exit_rule():
+    note = strategies.meta('ma_netcarry')['note']
+    assert '原交易腿净费差' in note and '当日最佳组合' not in note
+
+
+def test_sim01_exit_uses_held_pair_not_better_replacement(db):
+    cfg = config()
+    engine.run_day(cfg, db, '2026-12-01', pair('A'))
+    # 原空腿变为付费；另一所高费率不能让旧仓通过续持判断。
+    rows = pair('A', -.001) + pair('A', .004, sv='gate')[1:]
+    engine.run_day(cfg, db, '2026-12-02', rows)
+    first = db.q('SELECT * FROM positions WHERE id=1')[0]
+    assert first['exit_day'] == '2026-12-02' and first['close_reason'] == 'signal_faded'
+    assert db.open_positions()[0]['short_venue'] == 'gate'
+    engine.run_day(cfg, db, '2026-12-03', pair('A', 0) + pair('A', 0, sv='gate')[1:])
+    replay = engine._simulate(engine.load_history(db, 60), cfg, cfg)
+    assert replay['trades'] == 2
+    assert replay['total_return'] == pytest.approx(db.nav_series(1)[0]['nav']/cfg['capital_usd']-1)
+
+
+@pytest.mark.parametrize('blocked', [False, True])
+def test_daily_deleveraging_respects_depth_and_never_reopens(db, blocked):
+    cfg = config()
+    for u in ('A', 'SOXL'):
+        db.x('''INSERT INTO positions(underlying,long_venue,short_venue,entry_day,notional,
+                entry_long_mark,entry_short_mark,entry_fee) VALUES(?,?,?,?,?,?,?,?)''',
+             (u, 'binance', 'bybit', '2026-12-01', 10000, 100, 100, 14))
+    rows = pair('A', .004) + pair('SOXL') + pair('B', .008)
+    books = {(r['venue'], r['underlying']): dict(bids=[[99.99, 200]], asks=[[100.01, 200]], age_s=0)
+             for r in rows}
+    if blocked:
+        del books['bybit', 'SOXL']
+    out = engine.run_day(cfg, db, '2026-12-02', rows, books=books)
+    assert [p['underlying'] for p in db.open_positions()] == (['SOXL'] if blocked else ['A'])
+    assert out['risk']['fast50_pct'] == (.02 if blocked else .01)
+    assert len(db.q('SELECT * FROM fills')) == 2
+    assert db.q('SELECT close_reason FROM positions WHERE exit_day IS NOT NULL')[0][0] == 'risk_reduce'
+    assert engine.run_day(cfg, db, '2026-12-02', rows, books=books)['status'] == 'skipped'
+
+
+def test_legacy_overage_no_resize_normal_exit_releases_budget(db):
+    cfg = config(sim01_risk={'reduce_excess': False})
     db.x('''INSERT INTO positions(underlying,long_venue,short_venue,entry_day,notional,
             entry_long_mark,entry_short_mark,entry_fee) VALUES(?,?,?,?,?,?,?,?)''',
          ('SOXL', 'binance', 'bybit', '2026-10-31', 10000, 100, 100, 14))

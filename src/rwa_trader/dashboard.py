@@ -8,11 +8,13 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import strategies, realtime
+from .risk import reduction_plan
 from .engine import active_params, entry_ok, load_config, run_day, review_due
 from .store import Store
 
@@ -28,6 +30,7 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
         nav = st.nav_series(-1)
         last = nav[-1] if nav else None
         prev = nav[-2] if len(nav) > 1 else None
+        interval = (date.fromisoformat(last['day']) - date.fromisoformat(prev['day'])).days if last and prev else None
         peak, dd = cfg['capital_usd'], 0.
         for n in nav:
             peak = max(peak, n['nav'])
@@ -39,8 +42,9 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
         day = last["day"] if last else None
         cands = [dict(r) for r in st.q(
             "SELECT * FROM candidates WHERE day=? ORDER BY net_apr DESC LIMIT 60", (day,))] if day else []
+        reducing = bool(reduction_plan(cfg, pos))
         for c in cands:
-            c["pass_entry"] = bool(review_due(cfg, st, day) and entry_ok(c, cfg))
+            c["pass_entry"] = bool(not reducing and review_due(cfg, st, day) and entry_ok(c, cfg))
         opt = [dict(r) for r in st.q(
             "SELECT * FROM optimize_log ORDER BY day DESC LIMIT 10")]
         runs = [dict(r) for r in st.q("SELECT * FROM runs ORDER BY day DESC LIMIT 10")]
@@ -59,7 +63,8 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
                 "unrealized": last["unrealized"] if last else None,
                 "gross_exposure": last["gross_exposure"] if last else None,
                 "return_pct": ((last["nav"] / cfg["capital_usd"] - 1.0) * 100.0) if last else 0.0,
-                "daily_pnl": ((last["nav"] - prev["nav"]) if last and prev else None),
+                "daily_pnl": last['nav'] - prev['nav'] if last and prev and interval == 1 else None,
+                "settlement_interval_days": interval,
                 "max_drawdown_pct": dd * 100.0,
                 "days_recorded": len(nav),
                 "candidate_days": st.q('SELECT COUNT(DISTINCT day) FROM candidates')[0][0],
@@ -615,7 +620,7 @@ function showFrame(frame){
     td(fmt(p.long_mid,4)),td(fmt(p.short_mid,4)),td(fmt(p.basis_bp,2)),td(signed(p.funding_accrued)),td(signed(p.price_pnl),sgn(p.price_pnl)),td(fmt(p.age_s,1))]);
   for (const t of ['#t-pos','#t-pos2']) table(t,['标的','多腿 / 空腿','每腿名义','多腿中价','空腿中价','价差 bp','已结资金费','浮动盈亏','延迟 秒'],pos);
   $('#n-sig').textContent=sig.length;
-  $('#sig-eyebrow').textContent='实时筛选 · '+sig.length+' 个候选 · 每 '+(STATE.strategy_params.review_days||1)+' 天决策一次';
+  $('#sig-eyebrow').textContent=a?.reduce_only ? '持仓快损估算超限 · 下次日结只减仓' : '实时筛选 · '+sig.length+' 个候选 · 每 '+(STATE.strategy_params.review_days||1)+' 天决策一次';
   const head=['标的','多腿 / 空腿','多腿日费率','空腿日费率','估计净年化','价差 bp','开仓滑点 bp','手续费 USD','信号'];
   const rows=sig.map(c=>[td(c.underlying),td(legHtml(c.long_venue,c.short_venue)),td(percent(c.long_daily*100)),td(percent(c.short_daily*100)),td(pct(c.net_apr)),td(fmt(c.basis_bp)),td(c.slip_bp==null?'不可成交':fmt(c.slip_bp)),td(fmt(c.fee)),td(c.pass_entry?'入选':'—')]);
   table('#t-top',head,rows.slice(0,10));table('#t-sig',head,rows);

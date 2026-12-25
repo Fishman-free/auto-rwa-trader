@@ -10,7 +10,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import execution, settlements, signals, venues
-from .risk import PortfolioRisk
+from .risk import PortfolioRisk, reduction_plan
 
 ROOT = Path(__file__).resolve().parents[2]
 TUNABLE = {'open_threshold_apr', 'close_threshold_apr', 'max_positions', 'max_hold_days'}
@@ -157,7 +157,8 @@ def _settle(cfg, store, day, rows, books, snapshot):
     if errors:
         store.log(day, 'error', errors[0])
         store.x("UPDATE runs SET status='failed', note=? WHERE day=?", ("; ".join(errors), day))
-        return {"day": day, "status": "failed", "errors": errors}
+        return {"day": day, "status": "failed", "errors": errors,
+                "retry_market": snapshot is not None and bool(plan)}
 
     for r in rows:
         store.x("INSERT OR REPLACE INTO market VALUES(?,?,?,?,?,?,?,?)",
@@ -199,11 +200,22 @@ def _settle(cfg, store, day, rows, books, snapshot):
     remaining = {}  # 本账户本次日结的逐档余量，平仓与随后开仓共用。
     by_u = {c["underlying"]: c for c in cands}
     expired = set()
-    for p in store.open_positions():
+    risk = PortfolioRisk(cfg) if cfg.get('strategy') == 'ma_netcarry' else None
+    positions = store.open_positions()
+    margins = reduction_plan(cfg, positions)
+    reducing = bool(margins)
+    used = math.fsum(margins.values())
+    if reducing:
+        # 旧仓整对退出，保证金贡献大者优先；只有两腿都成交才释放额度。
+        positions.sort(key=lambda p: (-margins[p['id']], p['id']))
+        store.log(day, 'warn', f'SIM-01 旧仓快损 {used:.2f} 超预算，今日只减仓')
+    for p in positions:
         age = _days(p["entry_day"], day)
         c = by_u.get(p["underlying"])
         reason = None
-        if cfg.get("max_hold_days") and age >= cfg["max_hold_days"]:
+        if risk and reducing and used > risk.budget:
+            reason = 'risk_reduce'
+        elif cfg.get("max_hold_days") and age >= cfg["max_hold_days"]:
             reason = "max_hold"
             if cfg.get('fixed_term'):
                 expired.add(p['underlying'])
@@ -216,6 +228,12 @@ def _settle(cfg, store, day, rows, books, snapshot):
                     reason = 'carry_lost'
             elif not held or held is not c or not entry_ok(held, cfg):
                 reason = 'weekly_exit'
+        elif cfg.get('strategy') == 'ma_netcarry' and c is not None:
+            u, lv, sv = p['underlying'], p['long_venue'], p['short_venue']
+            gross = signals.annual_funding(lookup[sv, u]) - signals.annual_funding(lookup[lv, u])
+            cost = signals.cost_apr(cfg, cfg.get('cost_horizon_days') or cfg['max_hold_days'], lv, sv, u)
+            if gross - cost < cfg['close_threshold_apr']:
+                reason = 'signal_faded'
         elif c is not None and c["net_apr"] < cfg["close_threshold_apr"]:
             reason = "signal_faded"
         elif (c is None
@@ -238,12 +256,13 @@ def _settle(cfg, store, day, rows, books, snapshot):
                    realized_pnl=?, close_reason=? WHERE id=?""",
                 (day, exit_fee, pnl, realized, reason, p["id"]))
         execution.record(store, day, p['id'], 'close', legs)
+        if reducing:
+            used -= margins[p['id']]
         store.log(day, "info", f"close {p['underlying']} {p['long_venue']}/{p['short_venue']} "
                                f"{reason} pnl={realized:.2f}")
 
     # 3) 开仓：净 carry 达标、仓位与单所上限
     open_pos = store.open_positions()
-    risk = PortfolioRisk(cfg) if cfg.get('strategy') == 'ma_netcarry' else None
     floating = 0.
     if risk:
         for r in store.q('SELECT nav FROM nav ORDER BY day'):
@@ -257,7 +276,7 @@ def _settle(cfg, store, day, rows, books, snapshot):
         exposure[p["short_venue"]] = exposure.get(p["short_venue"], 0.0) + p["notional"]
     holds = {p["underlying"] for p in open_pos}
     target = capital * cfg["position_pct"]
-    pool = [c for c in cands if review and c['underlying'] not in expired and entry_ok(c, cfg)]
+    pool = [c for c in cands if not reducing and review and c['underlying'] not in expired and entry_ok(c, cfg)]
     pool.sort(key=lambda c: rank_value(c, cfg), reverse=True)
     for c in pool:
         if len(open_pos) >= cfg["max_positions"]:
@@ -392,8 +411,9 @@ def _simulate(hist: list, cfg: dict, p: dict) -> dict:
                 break
             cash += notional * (short[1] - long[1])
             pnl = notional * (long[0] / lp - short[0] / sp)
+            held_net = (short[1] - long[1]) * 365 - pair_cost(u, lv, sv)
             close = ((hold and _days(opened, day) >= hold) or u not in net_by_u
-                     or net_by_u[u] < p['close_threshold_apr'])
+                     or held_net < p['close_threshold_apr'])
             if close or last:
                 cash += pnl - fee_u
                 trades += int(close)  # 不用期末强平凑成交样本

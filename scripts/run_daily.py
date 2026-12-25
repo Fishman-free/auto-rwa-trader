@@ -7,6 +7,8 @@
   python scripts/run_daily.py --list
 """
 import argparse
+from contextlib import ExitStack
+from datetime import datetime, timezone
 import json
 import sys
 from pathlib import Path
@@ -45,23 +47,33 @@ def main(argv=None) -> int:
             return 2
 
     base = load_config(a.config)
-    rows = snap = None
-    if a.fixture:
-        rows = venues.load_fixture(Path(a.fixture))
-    else:
-        snap = realtime.capture(base)
-
+    day = a.day or datetime.now(timezone.utc).date().isoformat()
+    rows = venues.load_fixture(Path(a.fixture)) if a.fixture else None
     results = []
-    for sid in ids:
-        cfg = strategies.strategy_cfg(base, sid)
-        db = Path(a.db) if (a.db and len(ids) == 1) else strategies.db_path(sid, a.data_dir)
-        st = Store(db)
-        try:
-            res = run_day(cfg, st, day=a.day, rows=rows, snapshot=snap, force=a.force)
-            res["strategy"] = sid
-            results.append(res)
-        finally:
-            st.close()
+    with ExitStack() as stack:
+        feed = None
+        if rows is None:
+            feed = realtime.Feed(base).start()
+            stack.callback(feed.close)
+        for sid in ids:
+            cfg = strategies.strategy_cfg(base, sid)
+            db = Path(a.db) if (a.db and len(ids) == 1) else strategies.db_path(sid, a.data_dir)
+            st = Store(db)
+            try:
+                required = {(p[leg], p['underlying']) for p in st.open_positions()
+                            for leg in ('long_venue', 'short_venue')}
+                def settle():
+                    snap = realtime.wait_ready(feed, required=required) if feed else None
+                    return run_day(cfg, st, day=day, rows=rows, snapshot=snap, force=a.force)
+
+                res = settle()
+                if res.get('retry_market'):
+                    # 历史请求期间失效的行情不能入账。仅重试一次，整户重新预检。
+                    res = settle()
+                res["strategy"] = sid
+                results.append(res)
+            finally:
+                st.close()
     print(json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, default=str))
     bad = [r for r in results if r.get("status") not in ("ok", "skipped")]
     return 0 if not bad else 1

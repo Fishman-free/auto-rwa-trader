@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from . import engine, execution, signals, strategies
+from .risk import reduction_plan
 from .store import Store
 from .stream import Feed, BOOK_TTL, RATE_TTL
 
@@ -35,18 +36,25 @@ def settlement_snapshot(snap: dict) -> dict:
     return dict(rows=rows, books=books, status=status)
 
 
+def wait_ready(feed, timeout=90, *, required: set | frozenset = frozenset()):
+    deadline = time.monotonic() + timeout
+    while True:
+        snap = feed.snapshot()
+        missing = required - {(r['venue'], r['underlying']) for r in snap['rows']}
+        if ready(snap) and not missing:
+            return snap
+        if time.monotonic() >= deadline:
+            if ready(snap):
+                return snap  # 交给写锁内的持仓检查，记录缺腿并继续其他账户。
+            raise RuntimeError('行情未就绪，未结算：' + str(snap['status']))
+        time.sleep(.5)
+
+
 def capture(cfg, timeout=90):
     """Scheduled CLI without a persistent feed. Never fall back to fictitious fills."""
     feed = Feed(cfg).start()
     try:
-        deadline = time.monotonic() + timeout
-        while True:
-            snap = feed.snapshot()
-            if ready(snap):
-                return snap
-            if time.monotonic() >= deadline:
-                raise RuntimeError('行情未就绪，未结算：' + str(snap['status']))
-            time.sleep(.5)
+        return wait_ready(feed, timeout)
     finally:
         feed.close()
 
@@ -69,7 +77,8 @@ def _account(cfg, store, rows, lookup, books, day):
     nav = cash + unrealized if cash is not None and unrealized is not None else None
     history = engine.load_rate_history(store, day)
     candidates = signals.find_candidates(rows, cfg, history, day=day)
-    review = engine.review_due(cfg, store, day)
+    reducing = bool(reduction_plan(cfg, pos))
+    review = not reducing and engine.review_due(cfg, store, day)
     candidates.sort(key=lambda c: engine.rank_value(c, cfg), reverse=True)
     notional = cfg['position_pct'] * cfg['capital_usd']
     for c in candidates:
@@ -80,7 +89,7 @@ def _account(cfg, store, rows, lookup, books, day):
         c.update(pass_entry=bool(review and engine.entry_ok(c, cfg)),
                  slip_bp=sum(f['slip_bp'] for f in fills) if fills else None,
                  fee=sum(f['fee'] for f in fills) if fills else None)
-    return dict(nav=nav, cash=cash, unrealized=unrealized, positions=pos, signals=candidates,
+    return dict(nav=nav, cash=cash, unrealized=unrealized, positions=pos, signals=candidates, reduce_only=reducing,
                 return_pct=(nav / cfg['capital_usd'] - 1)*100 if nav is not None else None)
 
 

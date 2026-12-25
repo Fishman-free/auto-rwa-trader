@@ -2,32 +2,65 @@ name: daily-paper-run
 
 on:
   schedule:
-    # 00:00 UTC = 08:00 北京时间；从 2027-01-01 起每天
+    # 00:00 UTC = 08:00 北京时间；与本机分账。
     - cron: "0 0 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: paper-ledger-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   run:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pytest
-      - name: Fetch state from last artifact (best effort)
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: trader-state
-          path: data/paper
-      - name: Daily paper cycle
-        run: python scripts/run_daily.py --strategy all
       - name: Tests
         run: python -m pytest tests -q
+      - name: Find previous successful main cycle
+        id: last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/daily.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')
+          echo "run_id=$id" >> "$GITHUB_OUTPUT"
+      - name: Restore previous ledger (fail closed if expired)
+        if: steps.last.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.last.outputs.run_id }}
+          name: trader-state
+          path: data/paper
+      - name: Validate full account set
+        if: steps.last.outputs.run_id != ''
+        run: |
+          PYTHONPATH=src python - <<'PY'
+          from pathlib import Path
+          import sqlite3
+          from rwa_trader.strategies import ORDER
+          for sid in ORDER:
+              path = Path('data/paper', sid + '.db').resolve()
+              with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+                  assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',), sid
+                  assert db.execute('SELECT 1 FROM nav LIMIT 1').fetchone(), sid
+          PY
+      - name: Daily paper cycle
+        run: python scripts/run_daily.py --strategy all
       - name: Upload state
         uses: actions/upload-artifact@v4
         with:
           name: trader-state
           path: data/paper/*.db
+          if-no-files-found: error
           retention-days: 90

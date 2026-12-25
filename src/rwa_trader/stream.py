@@ -81,9 +81,11 @@ class Feed:
                 self._errors.clear()
                 self._targets.clear()
 
+    def _connection_proxy(self):
+        return self.proxy or ('http://127.0.0.1:7897' if venues._local_proxy_open() else None)
+
     async def _main(self):
-        proxy = self.proxy or ('http://127.0.0.1:7897' if venues._local_proxy_open() else None)
-        tasks = [asyncio.create_task(self._venue(v, proxy)) for v in self.venues]
+        tasks = [asyncio.create_task(self._venue(v)) for v in self.venues]
         while not self._stop.is_set():
             await asyncio.sleep(.1)
         for task in tasks:
@@ -119,13 +121,15 @@ class Feed:
                 selected[m['symbol']] = (u, raw, m)
         return selected
 
-    async def _venue(self, v, proxy):
+    async def _venue(self, v):
         delay = 1
         while True:
             exchange = None
             tasks = []
             try:
                 import ccxt.pro as pro
+                # 看板可能先于系统代理启动。每次重连重新探活，避免阻塞其他所的 WS。
+                proxy = await asyncio.to_thread(self._connection_proxy)
                 types = {'binance': ['linear'], 'bybit': ['linear'],
                          'hyperliquid': ['swap', 'hip3']}.get(v, ['swap'])
                 cls = getattr(pro, 'binanceusdm' if v == 'binance' else v)
