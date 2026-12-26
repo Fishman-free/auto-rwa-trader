@@ -6,7 +6,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
-from . import engine, execution, signals, strategies
+from . import engine, execution, guarded, signals, strategies
 from .risk import reduction_plan
 from .store import Store
 from .stream import Feed, BOOK_TTL, RATE_TTL
@@ -59,7 +59,25 @@ def capture(cfg, timeout=90):
         feed.close()
 
 
-def _account(cfg, store, rows, lookup, books, day):
+def _attribution(store, nav, capital):
+    funding, fees, basis = store.q('''SELECT COALESCE(SUM(funding_accrued),0),
+        COALESCE(SUM(entry_fee + COALESCE(exit_fee,0)),0),
+        COALESCE(SUM(CASE WHEN status='closed' THEN price_pnl ELSE 0 END),0) FROM positions''')[0]
+    best = store.q("SELECT underlying, realized_pnl FROM positions WHERE status='closed' "
+                   "AND realized_pnl>0 ORDER BY realized_pnl DESC, id LIMIT 1")
+    # 成交数量 × 成交价偏离中价。仅作备查，已含在开平仓价和盯市盈亏中。
+    total, priced, slip = store.q('''SELECT COUNT(*), COUNT(cost), SUM(cost) FROM (
+        SELECT CASE WHEN f.mark > 0 AND q.bid > 0 AND q.ask > q.bid THEN
+            f.notional * ABS(1.0 - (q.ask + q.bid) / (2.0 * f.mark)) END AS cost
+        FROM fills f LEFT JOIN fill_quotes q USING(day, position_id, leg, venue, side))''')[0]
+    net = nav - capital if nav is not None else None
+    return dict(funding=funding, fees=fees, closed_basis=basis, net=net,
+                total_fills=total, priced_fills=priced, slippage_usd=slip,
+                best_symbol=best[0][0] if best else None, best_profit=best[0][1] if best else None,
+                without_best=net-best[0][1] if net is not None and best else None)
+
+
+def _account(cfg, store, rows, lookup, books, day) -> dict:
     cfg = engine.active_params(cfg, store)
     last = store.nav_series(1)
     cash = last[-1]['cash'] if last else None
@@ -72,11 +90,15 @@ def _account(cfg, store, rows, lookup, books, day):
             l, s = long['mark'], short['mark']
             p.update(long_mid=l, short_mid=s, price_pnl=execution.price_pnl(p, l, s),
                      basis_bp=(s / l - 1) * 1e4, age_s=max(long['age_s'], short['age_s']))
+        p['net_pnl'] = (p['funding_accrued'] + p['price_pnl'] - p['entry_fee']
+                        if p['price_pnl'] is not None else None)
     complete = cash is not None and all(p['price_pnl'] is not None for p in pos)
     unrealized = sum(p['price_pnl'] for p in pos) if complete else None
     nav = cash + unrealized if cash is not None and unrealized is not None else None
     history = engine.load_rate_history(store, day)
-    candidates = signals.find_candidates(rows, cfg, history, day=day)
+    screen = {}
+    past = guarded.history(store, day) if cfg.get('entry_filter') == 'guarded' else None
+    candidates = signals.find_candidates(rows, cfg, history, day=day, screen=screen, past=past)
     reducing = bool(reduction_plan(cfg, pos))
     review = not reducing and engine.review_due(cfg, store, day)
     candidates.sort(key=lambda c: engine.rank_value(c, cfg), reverse=True)
@@ -86,10 +108,12 @@ def _account(cfg, store, rows, lookup, books, day):
             r = lookup[c[leg + '_venue'], c['underlying']]
             c[leg + '_daily'] = r['rate'] * r['settlements_per_day']
         fills = execution.match(c, notional, cfg, books, opening=True, marks={})
-        c.update(pass_entry=bool(review and engine.entry_ok(c, cfg)),
+        executable = past is None or guarded.executable(c, fills, cfg)
+        c.update(pass_entry=bool(review and executable and engine.entry_ok(c, cfg)),
                  slip_bp=sum(f['slip_bp'] for f in fills) if fills else None,
                  fee=sum(f['fee'] for f in fills) if fills else None)
     return dict(nav=nav, cash=cash, unrealized=unrealized, positions=pos, signals=candidates, reduce_only=reducing,
+                screen=screen, attribution=_attribution(store, nav, cfg['capital_usd']),
                 return_pct=(nav / cfg['capital_usd'] - 1)*100 if nav is not None else None)
 
 

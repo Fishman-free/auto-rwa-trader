@@ -315,6 +315,11 @@ dl.params dd{margin:0;font:600 18px/1 var(--display);font-variant-numeric:tabula
       </div>
       <section class="pane on" id="p-overview">
         <div class="ledger" id="ledger"></div>
+        <div class="eyebrow">累计盈亏拆分 · 美元</div>
+        <div class="scroll"><table id="attribution"></table></div>
+        <div class="note" id="slippage"></div>
+        <div class="note" id="concentration"></div>
+        <div class="note" id="screen"></div>
         <div class="eyebrow">实时持仓 · 盘口中价估值（美元）</div>
         <div class="scroll"><table id="t-pos"></table></div>
         <div class="eyebrow">实时信号 · 前 10 项</div>
@@ -510,7 +515,7 @@ function render(s){
   const st = s.strategy;
   $('#strategy-name').innerHTML = `<span>${label(st)}</span><span>模拟累计收益 ${percent(m.day ? m.return_pct : null)}</span><span>日末最大回撤 ${percent(m.day ? m.max_drawdown_pct : null)}</span>`;
   $('#strategy-rule').textContent = st.note;
-  $('#strategy-source').textContent = st.source+'　历史回测含闲钱利息，本机模拟不计闲钱利息。点击查看规则和来源。';
+  $('#strategy-source').textContent = st.source+(st.references.length?'　历史回测含闲钱利息，本机模拟不计闲钱利息。点击查看规则和来源。':'　本机模拟不计闲钱利息。');
   if ($('#references').dataset.sid !== s.strategy_id) {
     $('#references').innerHTML = st.references.map(research).join('');
     $('#references').dataset.sid = s.strategy_id;
@@ -526,12 +531,12 @@ function render(s){
     op.title = o.note;
   });
   if (sel.value !== (s.strategy_id || '')) sel.value = s.strategy_id || '';
-  table('#t-cmp', ['编号与策略','实时净值','浮动盈亏','实时收益','结算净值','结算收益','日末最大回撤','持仓','结算日'],
+  table('#t-cmp', ['编号与策略','实时净值','累计净盈亏','累计收益率','结算净值','结算收益','日末最大回撤','持仓','结算日'],
     opts.map(o => [
       td(label(o)), td('—'),td('—'),td('—'),td(fmt(o.nav)),td(percent(o.return_pct)),
       td(percent(o.max_drawdown_pct)),td(o.positions),td(o.day || '—')
     ]));
-  $('#cmp-note').textContent = '点击行查看该账户的规则。日末回撤从初始本金起算，按历次结算净值计算。实时净值用双腿盘口中价估算，不含下次资金费和退出成本。';
+  $('#cmp-note').textContent = '累计净盈亏从各账户起始本金计算，起始日可能不同。点击行查看规则。日末回撤按结算净值计算。中价估值不含未结资金费和退出成本。';
   document.querySelectorAll('#t-cmp tr').forEach((tr, i) => {
     if (i === 0 || !opts[i - 1]) return;
     tr.style.cursor = 'pointer';
@@ -573,11 +578,11 @@ function render(s){
   const sp = s.strategy_params || {};
   const P = [
     ['策略', label(st)],
-    ['开仓口径', ({net:'净费差',gross:'毛费差',persistent:'持续同向',weak_week:'弱周费差',two_weeks:'两周同向且覆盖成本'})[sp.entry_filter]],
+    ['开仓口径', ({net:'净费差',gross:'毛费差',persistent:'持续同向',weak_week:'弱周费差',two_weeks:'两周同向且覆盖成本',guarded:'持续费差、价差与成本复核'})[sp.entry_filter]],
     ['排序依据', ({net_apr:'净年化',gross_apr:'毛年化',weak_week:'弱周年化'})[sp.rank_by]],
     ['本金 USD', fmt(p.capital_usd, 0)],
     ['开仓线 年化', pct(p.open_threshold_apr)],
-    ['平仓线 净年化', sp.fixed_term?'到期退出':sp.incremental?'弱周年化 ≤ 3.85%':pct(p.close_threshold_apr)],
+    [sp.entry_filter==='guarded'?'原腿毛费差年化下限':'平仓线 净年化', sp.fixed_term?'到期退出':sp.incremental?'弱周年化 ≤ 3.85%':pct(p.close_threshold_apr)],
     ['决策周期', (sp.review_days||1)+' 天'],
     ['最大持仓', p.max_positions],
     ['最长持有', p.max_hold_days == null ? '不设到期' : (p.max_hold_days + ' 天')],
@@ -609,16 +614,25 @@ function showFrame(frame){
     `估值 ${Object.values(frame.comparison).filter(x=>x.nav!=null).length}/${STATE.strategy_options.length} 户　`+
     (a.nav==null?'持仓报价不完整或未结算，暂停估值':frame.ready?'每秒估值 · 日频模拟':'行情预热或部分缺失，暂缓结算') : '行情未就绪或连接中断，暂停估值';
   $('#venues').textContent=status.map(([v,x])=>`${v} 报价 ${x.rows}/${x.targets} · 深度 ${x.books} ${x.error||''}`).join('　');
-  $('#ledger').innerHTML=[['实时净值 USD',fmt(a?.nav),'按中价估算'],['实时收益',percent(a?.return_pct),'本金 '+fmt(m.capital,0)],
-    ['浮动盈亏',signed(a?.unrealized),'两腿合计'],['结算净值',fmt(m.nav),m.day||'未结算'],['现金 USD',fmt(m.cash),'含已结资金费'],
+  const attr=a?.attribution, pnl=x=>td(signed(x),sgn(x));
+  table('#attribution',['已记资金费','已平仓价差','已扣费用','持仓价差浮盈亏','累计净盈亏'],
+    [[pnl(attr?.funding),pnl(attr?.closed_basis),pnl(attr?(-attr.fees || 0):null),pnl(a?.unrealized),pnl(attr?.net)]]);
+  $('#slippage').textContent=!attr?'':!attr.total_fills?'暂无成交。':
+    `可核算滑点 ${fmt(attr.slippage_usd)} 美元（有盘口记录 ${attr.priced_fills}/${attr.total_fills} 笔）。已计入成交价，不再扣减。`;
+  $('#concentration').textContent=!attr?'':(attr.best_symbol?`剔除最大已平仓盈利 ${attr.best_symbol}（${signed(attr.best_profit)}）后：${signed(attr.without_best)}。`:'暂无已平仓盈利样本。')+
+    '资金费含快照估算；净盈亏未计未结资金费及未来平仓成本。';
+  const counts=a?.screen||{}, reasons={volume:'成交额不足',history:'费率缺日',direction:'同向不足',marks:'历史中价不足',basis:'价差异常',cost:'成本后不足',passed:'初筛通过'};
+  $('#screen').textContent=STATE.strategy_params.entry_filter==='guarded'&&a?'实时初筛（非日结记录） · '+Object.entries(reasons).map(([k,v])=>v+' '+(counts[k]||0)).join('　'):'';
+  $('#ledger').innerHTML=[['实时净值 USD',fmt(a?.nav),'按中价估算'],['累计收益率',percent(a?.return_pct),'本金 '+fmt(m.capital,0)],
+    ['累计净盈亏',signed(attr?.net),'实时净值减本金'],['结算净值',fmt(m.nav),m.day||'未结算'],['现金 USD',fmt(a?.cash),'含已记资金费'],
     ['双腿名义敞口',fmt(m.gross_exposure,0),m.configured_positions+' 个持仓']].map(([k,v,d])=>`<div><span>${k}</span><b>${v}</b><small>${d}</small></div>`).join('');
   STATE.strategy_options.forEach((o,i)=>{
     const cells=$('#t-cmp').rows[i+1].cells, b=frame?.comparison[o.id];
-    cells[1].textContent=fmt(b?.nav);cells[2].textContent=signed(b?.unrealized);cells[3].textContent=percent(b?.return_pct);
+    cells[1].textContent=fmt(b?.nav);cells[2].textContent=signed(b?.net);cells[3].textContent=percent(b?.return_pct);
   });
   const pos=(a?.positions||[]).map(p=>[td(p.underlying),td(legHtml(p.long_venue,p.short_venue)),td(fmt(p.notional,0)),
-    td(fmt(p.long_mid,4)),td(fmt(p.short_mid,4)),td(fmt(p.basis_bp,2)),td(signed(p.funding_accrued)),td(signed(p.price_pnl),sgn(p.price_pnl)),td(fmt(p.age_s,1))]);
-  for (const t of ['#t-pos','#t-pos2']) table(t,['标的','多腿 / 空腿','每腿名义','多腿中价','空腿中价','价差 bp','已结资金费','浮动盈亏','延迟 秒'],pos);
+    pnl(p.net_pnl),pnl(p.funding_accrued),pnl(-p.entry_fee),pnl(p.price_pnl),td(fmt(p.long_mid,4)),td(fmt(p.short_mid,4)),td(fmt(p.basis_bp,2)),td(fmt(p.age_s,1))]);
+  for (const t of ['#t-pos','#t-pos2']) table(t,['标的','多腿 / 空腿','每腿名义','持仓净盈亏','已记资金费','开仓费用','价差浮盈亏','多腿中价','空腿中价','价差 bp','延迟 秒'],pos);
   $('#n-sig').textContent=sig.length;
   $('#sig-eyebrow').textContent=a?.reduce_only ? '持仓快损估算超限 · 下次日结只减仓' : '实时筛选 · '+sig.length+' 个候选 · 每 '+(STATE.strategy_params.review_days||1)+' 天决策一次';
   const head=['标的','多腿 / 空腿','多腿日费率','空腿日费率','估计净年化','价差 bp','开仓滑点 bp','手续费 USD','信号'];
@@ -742,7 +756,8 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
                     return
                 if sid not in strategies.ORDER:
                     sid = default_sid
-                comparison = {k: {key: a[key] for key in ('nav','return_pct','unrealized')}
+                comparison = {k: dict(nav=a['nav'], return_pct=a['return_pct'], unrealized=a['unrealized'],
+                                      net=a['attribution']['net'])
                               for k,a in frame['accounts'].items()}
                 value = dict(strategy_id=sid, account=frame['accounts'][sid], comparison=comparison,
                              **{k:v for k,v in frame.items() if k != 'accounts'})

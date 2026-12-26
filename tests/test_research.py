@@ -16,6 +16,7 @@ def test_public_strategy_fields_preserve_legacy_identity():
         "f7_p0": ("F7-P0", "W5", ("两周平均", "7 天", "3.85%")),
         "l1": ("L1", "W4", ("较弱一周", "7 天", "42 天")),
         "cr": ("CR", "W5", ("续持", "42 天", "3.85%")),
+        "sim02": ("SIM-02", "本地实验", ("7 天", "价差", "成本", "反转")),
     }
     assert strategies.ORDER == list(expected)
     for sid, (code, owner, rules) in expected.items():

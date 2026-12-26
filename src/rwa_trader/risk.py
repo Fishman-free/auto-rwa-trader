@@ -5,7 +5,7 @@ import math
 
 
 def reduction_plan(cfg, positions):
-    if cfg.get('strategy') != 'ma_netcarry' or not cfg.get('sim01_risk', {}).get('reduce_excess'):
+    if cfg.get('strategy') not in ('ma_netcarry', 'sim02') or not cfg.get('sim01_risk', {}).get('reduce_excess'):
         return {}
     risk = PortfolioRisk(cfg)
     margins = {p['id']: p['notional'] / risk.leverage(p['underlying']) for p in positions}

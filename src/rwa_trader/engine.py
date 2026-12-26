@@ -9,7 +9,7 @@ import statistics
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import execution, settlements, signals, venues
+from . import execution, guarded, settlements, signals, venues
 from .risk import PortfolioRisk, reduction_plan
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -166,7 +166,9 @@ def _settle(cfg, store, day, rows, books, snapshot):
                  r["settlements_per_day"], r["mark"], r.get("volume_usd_24h") or 0.0))
     hist = load_rate_history(store, day)
     pairs = {}
-    cands = signals.find_candidates(rows, cfg, history=hist, day=day, held=pairs)
+    screen = {}
+    past = guarded.history(store, day) if cfg.get('entry_filter') == 'guarded' else None
+    cands = signals.find_candidates(rows, cfg, history=hist, day=day, held=pairs, screen=screen, past=past)
     review = review_due(cfg, store, day)
     for c in cands[:100]:
         store.x("INSERT OR REPLACE INTO candidates(day, underlying, long_venue, short_venue, "
@@ -200,7 +202,8 @@ def _settle(cfg, store, day, rows, books, snapshot):
     remaining = {}  # 本账户本次日结的逐档余量，平仓与随后开仓共用。
     by_u = {c["underlying"]: c for c in cands}
     expired = set()
-    risk = PortfolioRisk(cfg) if cfg.get('strategy') == 'ma_netcarry' else None
+    risk = PortfolioRisk(cfg) if cfg.get('strategy') in ('ma_netcarry', 'sim02') else None
+    risk_code = 'SIM-02' if cfg.get('strategy') == 'sim02' else 'SIM-01'
     positions = store.open_positions()
     margins = reduction_plan(cfg, positions)
     reducing = bool(margins)
@@ -208,7 +211,7 @@ def _settle(cfg, store, day, rows, books, snapshot):
     if reducing:
         # 旧仓整对退出，保证金贡献大者优先；只有两腿都成交才释放额度。
         positions.sort(key=lambda p: (-margins[p['id']], p['id']))
-        store.log(day, 'warn', f'SIM-01 旧仓快损 {used:.2f} 超预算，今日只减仓')
+        store.log(day, 'warn', f'{risk_code} 旧仓快损 {used:.2f} 超预算，今日只减仓')
     for p in positions:
         age = _days(p["entry_day"], day)
         c = by_u.get(p["underlying"])
@@ -221,6 +224,18 @@ def _settle(cfg, store, day, rows, books, snapshot):
                 expired.add(p['underlying'])
         elif cfg.get('fixed_term') or not review:
             continue
+        elif past is not None:
+            # 按原腿判断；开仓费用已发生，不再从续持收益扣第二次。
+            long, short = (lookup[p[k+'_venue'], p['underlying']] for k in ('long', 'short'))
+            carry = signals.annual_funding(short) - signals.annual_funding(long)
+            basis = short['mark'] / long['mark']
+            entry = p['entry_short_mark'] / p['entry_long_mark']
+            if round((basis - entry) * 1e4, 9) >= cfg['adverse_basis_bp']:
+                reason = 'basis_stop'
+            elif carry <= 0:
+                reason = 'carry_reversal'
+            elif carry < cfg['close_threshold_apr']:
+                reason = 'carry_decay'
         elif cfg.get('entry_filter') == 'two_weeks':
             held = pairs.get((p['underlying'], p['long_venue'], p['short_venue']))
             if cfg.get('incremental'):
@@ -242,6 +257,8 @@ def _settle(cfg, store, day, rows, books, snapshot):
             reason = "signal_gone"
         if not reason:
             continue
+        if past is not None:
+            expired.add(p['underlying'])
         marks = {leg: lookup[p[leg+'_venue'], p['underlying']]['mark'] for leg in ('long', 'short')}
         legs = execution.match(p, p['notional'], cfg, books, opening=False, marks=marks,
                                remaining=remaining)
@@ -284,11 +301,11 @@ def _settle(cfg, store, day, rows, books, snapshot):
         if c["underlying"] in holds:
             continue
         if risk and not risk.allows(cash + floating):
-            store.log(day, 'warn', 'SIM-01 日结回撤超限，停止新开仓')
+            store.log(day, 'warn', risk_code + ' 日结回撤超限，停止新开仓')
             break
         notional = risk.size(c['underlying'], target) if risk else target
         if risk and notional <= 0:
-            store.log(day, 'warn', 'SIM-01 快损预算已用尽，停止新开仓')
+            store.log(day, 'warn', risk_code + ' 快损预算已用尽，停止新开仓')
             break
         if (exposure.get(c["long_venue"], 0.0) + notional > capital * cfg["max_venue_pct"]
                 or exposure.get(c["short_venue"], 0.0) + notional > capital * cfg["max_venue_pct"]):
@@ -298,7 +315,13 @@ def _settle(cfg, store, day, rows, books, snapshot):
         legs = execution.match(c, notional, cfg, books, opening=True, remaining=pending,
                                marks={'long': c['long_mark'], 'short': c['short_mark']})
         if not legs:
+            if past is not None:
+                screen['depth_or_slippage'] = screen.get('depth_or_slippage', 0) + 1
             store.log(day, 'warn', f"{c['underlying']} 深度不足或滑点超限，跳过双腿开仓")
+            continue
+        if past is not None and not guarded.executable(c, legs, cfg):
+            screen['execution_cost'] = screen.get('execution_cost', 0) + 1
+            store.log(day, 'info', f"{c['underlying']} 实际盘口滑点复核后净费差不足，拒开")
             continue
         entry_fee = sum(f['fee'] for f in legs)
         pnl = notional * (c['long_mark']/legs[0]['mark'] - c['short_mark']/legs[1]['mark'])
@@ -348,7 +371,10 @@ def _settle(cfg, store, day, rows, books, snapshot):
     if risk:
         risk.settle(nav)
         result['risk'] = risk.report()
-        store.log(day, 'info', 'SIM-01 risk ' + json.dumps(result['risk']))
+        store.log(day, 'info', risk_code + ' risk ' + json.dumps(result['risk']))
+    if cfg.get('entry_filter') == 'guarded':
+        result['screen'] = screen
+        store.log(day, 'info', 'SIM-02 screen ' + json.dumps(screen))
     return result
 
 

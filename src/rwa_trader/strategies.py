@@ -119,6 +119,17 @@ STRATEGIES.update({
                note=_TWO_WEEKS + '自首个结算日起每 7 天复核，弱周年化扣除 42 天摊销成本与 3.85% 机会成本后为正才开仓。原组合续持免计往返成本；方向失效、基差超限或弱周年化不高于机会成本时平仓。',
                source='第五周 CR 日频近似 · 按本地标的池逐对筛选，未复现原池、线性规划、压力约束和尾仓处理。',
                params=dict(_HISTORY, hurdle=.0385, incremental=True)),
+    'sim02': dict(owner='本地实验', code='SIM-02', title='持续费差与价差保护', daily_approx=True,
+                  note='多低费率腿、空高费率腿。前 7 天至少 6 天同向，取当前、均值和中位数中最低费差。'
+                       '近七日至少三组历史中价，价差偏离中位数或绝对值过大不入场。按七天摊销，'
+                       '覆盖双腿往返成本和价差缓冲后净年化至少 8%。每腿最多本金 2%，单所 6%，最多五对。'
+                       '每日检查原腿，费差反转、收益衰减、价差恶化或满七天尝试平仓，当天不回补。'
+                       '快损预算和日末回撤停开线均为 1%。',
+                  source='独立前瞻模拟 · 费率预热不计收益，无同版历史回测。',
+                  params=dict(entry_filter='guarded', rank_by='net_apr', optimize_locked=True,
+                              position_pct=.02, max_venue_pct=.06, max_positions=5, max_hold_days=7,
+                              cost_horizon_days=7, open_threshold_apr=.08, close_threshold_apr=.02,
+                              max_basis_bp=30, max_slippage_bp=5, adverse_basis_bp=25)),
 })
 ORDER = list(STRATEGIES)
 
@@ -131,11 +142,11 @@ def meta(sid: str) -> dict:
         + ("先平后开。" if sid == 'ma_netcarry' else "先平后开，平仓信号看同一标的当日最佳组合。")
         + "原两腿均有报价但该标的已无候选时也平仓。"
     )
-    if s['params']['entry_filter'] == 'two_weeks':
+    if s['params']['entry_filter'] in ('two_weeks', 'guarded'):
         note = s['note']
-    refs = references(sid)
+    refs = [] if sid == 'sim02' else references(sid)
     return {"id": sid, "owner": s["owner"], "code": s["code"], "title": s["title"], "note": note,
-            "benchmark": None if sid == 'ma_netcarry' else refs[0].copy(),
+            "benchmark": None if sid == 'ma_netcarry' or not refs else refs[0].copy(),
             "source": s["source"], "daily_approx": s["daily_approx"], "references": refs}
 
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 from itertools import permutations
 from datetime import date, timedelta
 
+from . import guarded
+
 
 def leg_fee_bp(cfg: dict, venue: str | None = None, underlying: str | None = None) -> float:
     """单腿吃单费：先按「场所:标的」覆盖，再按场所覆盖，最后回落全局 fee_bp。
@@ -88,13 +90,14 @@ def historical_edge(c, cfg, history, day):
     return True
 
 
-def find_candidates(rows: list[dict], cfg: dict, history: dict | None = None, *, day=None, held=None) -> list[dict]:
+def find_candidates(rows: list[dict], cfg: dict, history: dict | None = None, *, day=None, held=None,
+                    screen=None, past=None) -> list[dict]:
     by: dict[str, dict[str, dict]] = {}
     for r in rows:
         if not r.get("ok", True):
             continue
         v = r.get("volume_usd_24h") or 0.0
-        if v and v < cfg["min_volume_usd_24h"]:
+        if cfg.get('entry_filter') != 'guarded' and v and v < cfg["min_volume_usd_24h"]:
             continue
         by.setdefault(r["underlying"], {})[r["venue"]] = r
 
@@ -118,6 +121,12 @@ def find_candidates(rows: list[dict], cfg: dict, history: dict | None = None, *,
                         long_symbol=l["symbol"], short_symbol=s["symbol"],
                         long_volume=l.get("volume_usd_24h") or 0.0,
                         short_volume=s.get("volume_usd_24h") or 0.0)
+            if cfg.get('entry_filter') == 'guarded':
+                reason = guarded.qualify(cand, cfg, past or {})
+                if screen is not None:
+                    screen[reason] = screen.get(reason, 0) + 1
+                if reason != 'passed':
+                    continue
             if cfg.get('entry_filter') == 'two_weeks':
                 if not historical_edge(cand, cfg, history, day):
                     continue
@@ -126,6 +135,6 @@ def find_candidates(rows: list[dict], cfg: dict, history: dict | None = None, *,
             if best is None or cand['net_apr'] > best['net_apr']:
                 best = cand
         if best:
-            out.append(_enrich(best, history))
+            out.append(best if cfg.get('entry_filter') == 'guarded' else _enrich(best, history))
     out.sort(key=lambda c: c["net_apr"], reverse=True)
     return out

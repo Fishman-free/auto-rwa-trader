@@ -1,7 +1,7 @@
 """双腿全成或全拒的纸面撮合；数量是标的单位，金额是 USD。"""
 import math
 
-from . import signals
+from . import guarded, signals
 
 
 def sweep(book, buy, amount, *, quote, sizes=None):
@@ -53,7 +53,17 @@ def match(pair, notional, cfg, books, *, opening, marks, remaining=None):
                 pending[key] = remaining.get(key, {}).copy()
             fill = sweep(books.get((venue, pair['underlying'])), buy,
                          notional if opening else qty, quote=opening, sizes=pending.get(key))
-            if not fill or fill['slip_bp'] > cfg.get('max_slippage_bp', 100):
+            if not fill:
+                return None
+            if cfg.get('entry_filter') == 'guarded':
+                # 独立中价可能比盘口更新。开仓、减仓和退出都按较大偏移复核。
+                ref = pair[leg + '_mark'] if opening else marks[leg]
+                if not math.isfinite(ref) or ref <= 0:
+                    return None
+                fill['slip_bp'] = max(fill['slip_bp'], abs(fill['mark'] / ref - 1) * 1e4)
+                if guarded.exceeds_bp(fill['slip_bp'], cfg['max_slippage_bp']):
+                    return None
+            elif fill['slip_bp'] > cfg.get('max_slippage_bp', 100):
                 return None
             cost = fee_bp  # VWAP already includes spread + book impact
         legs.append(dict(fill, leg=leg, venue=venue, fee=fill['notional'] * cost / 1e4))
