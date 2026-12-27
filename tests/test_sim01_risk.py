@@ -126,16 +126,15 @@ def test_walk_forward_rejects_known_drawdown_in_either_window(db, dip):
     out = engine.maybe_optimize(cfg, db, '2026-11-21')
     detail = json.loads(db.q('SELECT detail FROM optimize_log')[0][0])
     assert 'margin_leverage' not in detail['grid']
-    assert out and out['adopted'] is (dip is None)
-    if dip == 12:
-        assert 'train_drawdown' in out['reasons']
-    if dip == 20:
-        assert 'validation_drawdown' in out['reasons']
-    if dip is None:
-        for stage in ('train', 'validation'):
-            winner = detail[stage]['candidate']
-            assert winner['max_fast50_pct'] == .01
-            assert winner['hourly_max_drawdown'] is None and winner['joint_status'] == 'unverified'
+    assert out and not out['adopted']
+    if dip:
+        trial = json.loads(db.q("SELECT data FROM opt_trials WHERE kind='grid'")[0][0])
+        assert trial['max_drawdown'] > .01
+        assert 'no_train_improvement' in out['reasons']
+    else:
+        winner = detail['train']['candidate']
+        assert winner['max_fast50_pct'] == .01
+        assert winner['hourly_max_drawdown'] is None and winner['joint_status'] == 'unverified'
 
 
 def test_old_positions_block_dashboard_entries_until_reduced(tmp_path, request):

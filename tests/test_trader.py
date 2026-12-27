@@ -165,7 +165,7 @@ def _seed_history(st, days=25, gross=0.5):
         st.x("INSERT INTO nav VALUES(?,?,?,?,?,?)", (d, 100000.0, 100000.0, 0.0, 0.0, ""))
 
 
-def test_optimizer_adopts_better_params(tmp_path):
+def test_optimizer_freezes_before_future_evidence(tmp_path):
     st = Store(tmp_path / "t.db")
     cfg = cfg_tmp(open_threshold_apr=0.99, close_threshold_apr=0.02,
                   optimize={"enabled": True, "every_days": 7, "min_history_days": 21,
@@ -174,10 +174,11 @@ def test_optimizer_adopts_better_params(tmp_path):
                                      "close_threshold_apr": [0.02],
                                      "max_positions": [2], "max_hold_days": [3]}})
     _seed_history(st)
-    out = maybe_optimize(cfg, st, "2026-12-20")
-    assert out["adopted"] is True
-    assert st.get_param("open_threshold_apr") == 0.04
-    assert st.q("SELECT adopted FROM optimize_log")[0]["adopted"] == 1
+    out = maybe_optimize(cfg, st, "2026-11-25")
+    assert out and not out["adopted"]
+    assert st.get_param("open_threshold_apr") is None
+    assert st.q("SELECT adopted FROM optimize_log")[0]["adopted"] == 0
+    assert st.q("SELECT phase FROM opt_rounds")[0][0] == 'sealed'
     st.close()
 
 
@@ -190,7 +191,7 @@ def test_optimizer_keeps_current_when_no_gain(tmp_path):
                                      "close_threshold_apr": [0.02],
                                      "max_positions": [2], "max_hold_days": [3]}})
     _seed_history(st)
-    out = maybe_optimize(cfg, st, "2026-12-20")
+    out = maybe_optimize(cfg, st, "2026-11-25")
     assert out["adopted"] is False
     assert st.q("SELECT adopted FROM optimize_log")[0]["adopted"] == 0
     st.close()

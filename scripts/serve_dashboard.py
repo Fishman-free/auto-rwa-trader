@@ -14,5 +14,6 @@ if __name__ == "__main__":
     ap.add_argument("--config", default=str(ROOT / "config" / "config.json"))
     ap.add_argument("--port", type=int, default=8788)
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument('--always-on', action='store_true', help='常驻检查当日纸面日结和调参')
     a = ap.parse_args()
-    serve(a.db, a.port, a.host, a.config)
+    serve(a.db, a.port, a.host, a.config, always_on=a.always_on)

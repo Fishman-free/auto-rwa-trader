@@ -1,5 +1,6 @@
 """SIM-01 优化回放：只用内存数据库。"""
 import json
+from datetime import date, timedelta
 import sys
 from pathlib import Path
 
@@ -27,7 +28,7 @@ def config(**kwargs):
 
 
 def snapshot(db, i, rate=.0005, long=100., short=100., candidate=True, u='A'):
-    day = f'2026-11-{i:02}'
+    day = (date(2026, 11, 1) + timedelta(days=i-1)).isoformat()
     for venue, mark, r, n in [('L', long, .0001, 1), ('S', short, rate, 3)]:
         db.x('INSERT INTO market VALUES(?,?,?,?,?,?,?,?)', (day, venue, u, u, r, n, mark, 1e7))
     if candidate:
@@ -75,7 +76,7 @@ def test_rate_only_warmup_does_not_block_first_validation(db):
     for i in range(2, 23):
         snapshot(db, i)
     out = engine.maybe_optimize(config(open_threshold_apr=.99), db, '2026-11-22')
-    assert out and out['adopted'], out
+    assert out and not out['adopted'] and out['reasons'] == ['frozen']
     detail = json.loads(db.q('SELECT detail FROM optimize_log')[0]['detail'])
     assert detail['days'] == 21 and detail['train']['start'] == '2026-11-02'
 
@@ -84,36 +85,48 @@ def test_rate_only_warmup_does_not_block_first_validation(db):
 def test_walk_forward_only_train_selects_and_holdout_can_veto(db, scenario):
     cfg = config(open_threshold_apr=.99)
     for i in range(1, 22):
-        snapshot(db, i, long=90 if i >= 16 and scenario == 'reversal' else 100)
-    if scenario == 'missing':
-        db.x("DELETE FROM market WHERE day='2026-11-18'")
+        snapshot(db, i)
     assert engine.maybe_optimize(cfg, db, '2026-11-20') is None
     out = engine.maybe_optimize(cfg, db, '2026-11-21')
-    assert out is not None
+    assert out and not out['adopted']
     row, = db.q('SELECT * FROM optimize_log')
     detail = json.loads(row['detail'])
     assert json.loads(row['chosen'])['open_threshold_apr'] == .04
-    assert detail['train']['end'] == '2026-11-14'
-    assert detail['validation']['start'] == '2026-11-15'
-    assert detail['validation']['baseline']['trades'] == 0
-    assert out['adopted'] is (scenario == 'gain')
-    assert bool(detail['reasons']) is not out['adopted']
-    assert bool(db.q('SELECT * FROM params')) is out['adopted']
+    assert detail['train']['end'] == '2026-11-21'
+    for i in range(22, 78):
+        snapshot(db, i, long=90 if i >= 25 and scenario == 'reversal' else 100)
+    if scenario == 'missing':
+        db.x("DELETE FROM market WHERE day='2026-11-28'")
     assert engine.maybe_optimize(cfg, db, '2026-11-27') is None
+    result = engine.maybe_optimize(cfg, db, '2027-01-16')
+    assert result and not result['adopted']
+    decision = json.loads(db.q('SELECT detail FROM opt_rounds ORDER BY day')[0][0])
+    if scenario == 'missing':
+        assert decision['reasons'][0].startswith('missing_market')
+    else:
+        assert decision['validation']['start'] == '2026-11-22'
+        assert decision['validation']['baseline']['trades'] == 0
+        assert 'validation_fast50' in decision['reasons']  # flat baseline
+        if scenario == 'reversal':
+            assert 'validation_return' in decision['reasons']
+    assert not db.q('SELECT * FROM params')
 
 
 @pytest.mark.parametrize('case,reason', [('gap', 'missing_day'), ('few', 'validation_trades'),
                                         ('dip', 'validation_drawdown'), ('none', 'missing_market')])
 def test_incomplete_history_or_risky_holdout_never_adopted(db, case, reason):
     cfg = config(open_threshold_apr=.99)
-    for i in range(1, 23):
-        if case == 'gap' and i == 16:
+    for i in range(1, 22):
+        snapshot(db, i)
+    engine.maybe_optimize(cfg, db, '2026-11-21')
+    for i in range(22, 78):
+        if case == 'gap' and i == 26:
             continue
-        snapshot(db, i, long=99 if case == 'dip' and i == 17 else 100,
-                 rate=.0001 if case == 'few' and i >= 19 else .0005)
+        snapshot(db, i, long=99 if case == 'dip' and i == 27 else 100,
+                 rate=.0001 if case == 'few' and i >= 23 else .0005)
     if case == 'none':
-        db.x('DELETE FROM market')
-    out = engine.maybe_optimize(cfg, db, '2026-11-22')
+        db.x("DELETE FROM market WHERE day>='2026-11-22'")
+    out = engine.maybe_optimize(cfg, db, '2027-01-16')
     assert out and not out['adopted']
     assert any(r.startswith(reason) for r in out['reasons'])
     assert not db.q('SELECT * FROM params')

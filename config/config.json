@@ -43,7 +43,6 @@
   "max_hold_days": 14,
   "optimize": {
     "enabled": true,
-    "every_days": 7,
     "min_history_days": 21,
     "window_days": 60,
     "improve_by": 0.10,

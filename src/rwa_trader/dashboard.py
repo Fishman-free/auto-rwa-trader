@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import strategies, realtime
+from . import strategies, realtime, prospective, resident
 from .risk import reduction_plan
 from .engine import active_params, entry_ok, load_config, run_day, review_due
 from .store import Store
@@ -83,6 +83,7 @@ def build_state(db_path: str | Path, cfg: dict) -> dict:
             "closed_positions": closed,
             "candidates": cands,
             "optimize_log": opt,
+            "optimizer": prospective.status(st) if not cfg.get("optimize_locked") else None,
             "runs": runs,
             "logs": logs,
             "job": dict(_RUN_STATE),
@@ -600,7 +601,11 @@ function render(s){
     (s.runs || []).map(r => [td(r.day), td(r.status === 'ok' ? '<span class="chip">成功</span>' : '<span class="chip">' + r.status + '</span>'),
       td('<span class="leg">' + String(r.started_at || '').slice(5,19).replace('T',' ') + '</span>'), td('<span class="mut">' + (r.note || '') + '</span>')]));
 
-  $('#opt-note').textContent = st.code==='SIM-01'?`已积累 ${m.candidate_days} 个候选日 · 满 21 天后每 7 天评估 · 留出期验证通过才调参`:'本策略锁定参数，作为独立对照';
+  const op=s.optimizer, ev=op?.rule_stats;
+  const daemon=s.resident?.enabled?`常驻 · ${s.resident.status} · ${s.resident.heartbeat||''}`:'手动模式';
+  $('#opt-note').textContent = daemon + ' ｜ ' + (op ?
+    `候选日 ${m.candidate_days}（含缺口前） · 累计 N=${op.n} · ${op.phase==='sealed'?'冻结至 '+op.end:'等待连续窗口内 21 个候选日'} · 样本外 ${op.oos_days} 天` +
+    (ev?` · 候选回放 DSR ${ev.dsr?.toFixed(4)??'—'} · 夏普 ${fmt(ev.sharpe)} · 95% CI ${ev.sharpe_ci?.map(x=>fmt(x)).join(' ~ ')??'—'} · 日差 95% CI ${ev.delta_ci.map(x=>pct(x)).join(' ~ ')}`:'') + (op.deployed?` · 已执行模拟盘夏普 ${fmt(op.deployed.sharpe)} · 95% CI ${op.deployed.sharpe_ci?.map(x=>fmt(x)).join(' ~ ')??'—'}`:'') : '固定参数对照');
   $('#note').textContent = '仅模拟交易。每秒估值，按日结算；盘中估值不含下次资金费和退出成本。盘口超 15 秒或费率超 150 秒剔除。';
   showFrame(FRAME?.strategy_id === SID && Date.now()/1000-FRAME.asof<4 ? FRAME : null);
   $('#logs').textContent = (s.logs || []).map(l => l.day + ' [' + l.level + '] ' + l.msg).join('\n') || '暂无日志';
@@ -723,7 +728,7 @@ def _start_run(db_path: str | Path, config_path: str | Path | None, sid: str | N
 
 
 def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None = None,
-                 data_dir: str | Path | None = None, monitor=None):
+                 data_dir: str | Path | None = None, monitor=None, worker=None):
     data_dir = data_dir or strategies.data_dir()
     default_sid = "ma_netcarry" if "ma_netcarry" in strategies.STRATEGIES else strategies.ORDER[0]
 
@@ -763,7 +768,9 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
                              **{k:v for k,v in frame.items() if k != 'accounts'})
                 self._send(200, json.dumps(value, allow_nan=False).encode(), 'application/json')
             elif path == "/api/state":
-                body = json.dumps(build_multi_state(data_dir, cfg, sid),
+                state = build_multi_state(data_dir, cfg, sid)
+                state["resident"] = worker.state if worker else {"enabled": False}
+                body = json.dumps(state,
                                   ensure_ascii=False, default=str).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             else:
@@ -791,18 +798,23 @@ def make_handler(db_path: str | Path, cfg: dict, config_path: str | Path | None 
 
 
 def serve(db_path: str | Path, port: int = 8788, host: str = "127.0.0.1",
-          config_path: str | Path | None = None, data_dir: str | Path | None = None):
+          config_path: str | Path | None = None, data_dir: str | Path | None = None, *, always_on=False):
     cfg = load_config(config_path)
     data_dir = data_dir or strategies.data_dir()
     monitor = realtime.Monitor(cfg, data_dir)
+    worker = resident.Resident(cfg, data_dir, monitor.feed) if always_on else None
     httpd = ThreadingHTTPServer((host, port),
-                                make_handler(db_path, cfg, config_path, data_dir, monitor))
+                                make_handler(db_path, cfg, config_path, data_dir, monitor, worker))
     print(f"dashboard: http://{host}:{port}/  (db={db_path})")
     try:
         monitor.start()
+        if worker:
+            worker.thread.start()
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
+        if worker and worker.thread.is_alive():
+            worker.close()
         monitor.close()

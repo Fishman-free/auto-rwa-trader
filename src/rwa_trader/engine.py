@@ -1,7 +1,6 @@
-"""每日主循环：取行情 → 发现信号 → 记账（资金费/基差/费用）→ 开平仓 → 净值 → 周度自优化。"""
+"""每日主循环：取行情 → 发现信号 → 记账（资金费/基差/费用）→ 开平仓 → 净值 → 前向自优化。"""
 from __future__ import annotations
 
-import itertools
 import json
 import math
 import os
@@ -484,73 +483,9 @@ def _simulate(hist: list, cfg: dict, p: dict) -> dict:
     return dict(sharpe=sharpe, total_return=nav / capital - 1, max_drawdown=risk.daily_dd,
                 max_fast50_pct=max_fast50, worst_venue_pct=max_venue, hourly_max_drawdown=None,
                 joint_status='failed' if failed else 'unverified',
-                trades=trades, error=error)
+                trades=trades, error=error, returns=returns)
 
 
 def maybe_optimize(cfg: dict, store, day: str) -> dict | None:
-    """只在时间靠前的训练段选一个组合，后段独立空仓起算，只能否决。"""
-    o = cfg["optimize"]
-    if cfg.get('optimize_locked') or not o.get('enabled', True):
-        return None
-    last = store.q("SELECT day FROM optimize_log ORDER BY day DESC LIMIT 1")
-    if last and _days(last[0]["day"], day) < o["every_days"]:
-        return None
-    days = store.q('SELECT DISTINCT day FROM candidates WHERE day<=? ORDER BY day DESC LIMIT ?',
-                   (day, o['min_history_days']))
-    if len(days) < o['min_history_days']:
-        return None
-    hist = load_history(store, o['window_days'], day)
-    n = max(7, len(hist) // 3)
-    train, validation = hist[:-n], hist[-n:]
-    if len(train) < 2:
-        return None
-    baseline = _simulate(train, cfg, cfg)
-    limits = PortfolioRisk(cfg)
-    grid = {k: v for k, v in o['grid'].items() if k in TUNABLE}
-    keys = list(grid)
-    best_p, winner = cfg, baseline
-    if not baseline['error']:
-        for combo in itertools.product(*grid.values()):
-            p = {**cfg, **dict(zip(keys, combo))}
-            m = _simulate(train, cfg, p)
-            if (not m['error'] and m['trades'] >= 2 and m['total_return'] > 0
-                    and m['sharpe'] > winner['sharpe'] + 1e-9):
-                best_p, winner = p, m
-
-    cur = _simulate(validation, cfg, cfg)
-    best = _simulate(validation, cfg, best_p) if best_p is not cfg else cur
-    reasons = list(dict.fromkeys(m['error'] for m in (baseline, cur, best) if m['error']))
-    if _days(hist[0][0], hist[-1][0]) != len(hist) - 1:
-        reasons.append('missing_day')
-    if best_p is cfg or winner['sharpe'] <= max(0., baseline['sharpe']) * (1 + o['improve_by']):
-        reasons.append('no_train_improvement')
-    if best['trades'] < 2:
-        reasons.append('validation_trades')
-    if best['total_return'] <= max(0., cur['total_return']):
-        reasons.append('validation_return')
-    if best['sharpe'] <= max(.5, cur['sharpe'] * (1 + o['improve_by'])):
-        reasons.append('validation_sharpe')
-    # 保留额外回撤至多 5 bp 的独立约束。两段只要已知超限，就不能采纳。
-    if winner['max_drawdown'] > limits.dd_limit:
-        reasons.append('train_drawdown')
-    if best['max_drawdown'] > min(limits.dd_limit, cur['max_drawdown'] + .0005):
-        reasons.append('validation_drawdown')
-    for stage, metrics in (('train', winner), ('validation', best)):
-        if metrics['max_fast50_pct'] > limits.fast_limit:
-            reasons.append(stage + '_fast50')
-    adopt = not reasons
-    chosen = {k: best_p[k] for k in keys}
-    detail = dict(current=cur, best=best, grid=grid, days=len(hist), reasons=reasons,
-                  baseline_params={k: cfg[k] for k in keys},
-                  train=dict(start=train[0][0], end=train[-1][0], baseline=baseline, candidate=winner),
-                  validation=dict(start=validation[0][0], end=validation[-1][0], baseline=cur, candidate=best))
-    store.x("INSERT INTO optimize_log VALUES(?,?,?,?,?,?)",
-            (day, json.dumps(chosen, ensure_ascii=False),
-             int(adopt), cur["sharpe"], best["sharpe"],
-             json.dumps(detail, ensure_ascii=False)))
-    if adopt:
-        store.save_params(day, chosen, 'optimizer')
-    decision = 'adopted' if adopt else 'kept current: ' + ', '.join(reasons)
-    store.log(day, 'info', f"optimizer {decision}; validation sharpe {cur['sharpe']:.3f} -> "
-                           f"{best['sharpe']:.3f} params={json.dumps(chosen)}")
-    return dict(adopted=adopt, current_sharpe=cur['sharpe'], best_sharpe=best['sharpe'], reasons=reasons)
+    from .prospective import advance
+    return advance(cfg, store, day)

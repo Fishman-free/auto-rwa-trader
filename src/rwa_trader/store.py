@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS nav(day TEXT PRIMARY KEY, nav REAL, cash REAL,
 CREATE TABLE IF NOT EXISTS params(day TEXT PRIMARY KEY, params TEXT, source TEXT);
 CREATE TABLE IF NOT EXISTS optimize_log(day TEXT, chosen TEXT, adopted INTEGER,
     metric REAL, best_metric REAL, detail TEXT);
+CREATE TABLE IF NOT EXISTS opt_trials(day TEXT, rule TEXT, kind TEXT, data TEXT,
+    sr REAL, weight INTEGER NOT NULL CHECK(weight>0));
+CREATE TABLE IF NOT EXISTS opt_rounds(day TEXT PRIMARY KEY, end TEXT, rule TEXT, phase TEXT,
+    baseline TEXT, chosen TEXT, detail TEXT, consumed TEXT);
+CREATE TABLE IF NOT EXISTS opt_oos(day TEXT PRIMARY KEY, rule TEXT, frozen TEXT,
+    candidate REAL NOT NULL, baseline REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS logs(day TEXT, level TEXT, msg TEXT);
 """
 

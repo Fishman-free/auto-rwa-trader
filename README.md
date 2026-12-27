@@ -79,9 +79,7 @@ SIM-01 的新开仓和调参回放执行组合限额。按 `margin_leverage` 估
 
        python scripts/export_team_tables.py --db data/paper/ma_netcarry.db \
            --start 2026-12-20 --end 2026-12-22 --out build/w5_paper_3d --source paper_ma_netcarry
-5. **自优化**（`maybe_optimize`）：SIM-01 累计至少 21 个候选日后，每 7 天在最近 60 个候选日上网格回放
-   `open_threshold_apr / close_threshold_apr / max_positions / max_hold_days`，
-   按时间切分选参与留出验证，无法复算双腿行情时不采纳。记录写入 `optimize_log`，历史参数见 `params`。Hermes 的定期技能复盘独立于交易引擎，需另行配置；复盘只读取模拟账，不直接改参数。
+5. **自优化**：只有 SIM-01 可调参。下方列出证据、采纳和运行规则。Hermes 复盘独立，只读模拟账。
 6. **看板**（`dashboard.py`）：`/api/state` 提供结算账与策略说明，`/api/live` 每秒更新估值、信号、盘口可成交性及八账户对比，`/api/research` 返回独立研究档案。累计净盈亏为已记资金费加已平仓价差、减已扣费用、加持仓浮盈亏。盘口滑点只统计有成交中价依据的部分，不重复扣减。剔除最大盈利按单笔平仓净收益计算。
 
 ## 目录
@@ -90,20 +88,25 @@ SIM-01 的新开仓和调参回放执行组合限额。按 `margin_leverage` 估
     src/rwa_trader/           venues/signals/engine/store/dashboard
     scripts/                  run_daily.py、serve_dashboard.py、export_team_tables.py
     data/fixtures/            2026-12-20 实取快照（离线测试用；all7 为 7 所全量 280 行）
-    scheduler/                Windows 计划任务脚本（每日 08:00，起 2027-01-01）
+    scheduler/                Windows 计划任务脚本（常驻模拟盘）
     tests/                    账本、优化、行情、撮合、回撤和策略元数据测试
     .github/workflows/daily.yml  云端每日纸面跑（08:00 UTC+8 = 00:00 UTC）
 
-## 定时任务（挂在本地，2027-01-01 起每天 08:00）
+## 常驻模拟盘
 
-    scheduler/register_windows_task.bat
+    python scripts/serve_dashboard.py --port 8788 --always-on
 
-等价命令：
+Windows 运行 scheduler/register_windows_task.bat 注册当前用户的 RWA_Trader_Realtime。登录后启动，每五分钟检查一次进程，忽略重复实例。仅本机在线且保持登录时有效。去掉 --always-on 单独启动看板不会自动结算。旧版每日任务可作兜底；云端 Actions 仍按日运行，账本独立。
 
-    schtasks /Create /F /TN "RWA_Trader_Daily" /TR "\"<python>\" \"<repo>\scripts\run_daily.py\"" /SC DAILY /ST 08:00 /SD 2027/01/01
+常驻线程每 60 秒检查八个账户，只对当天尚未成功的账户尝试日结。日期按 UTC，不补写离线日。复用实时行情，覆盖率、双腿时效、逐期资金费要求不变。日结和调参沿用同一 SQLite 写事务，重复启动不会重复结算。/api/state 查看 resident.heartbeat、pending 和 optimizer；停机或休眠期间无法更新。没有真实订单。
 
-先手动跑一遍 `run_daily.py` 确认返回 `status: ok`，再看任务计划程序。
-每个策略写自己的 `data/paper/<id>.db`，不回写旧版 `data/trader.db`。
+## SIM-01 参数采纳
+
+- 最近 60 日连续日历内积累至少 21 个候选日才启动，遇缺日从下一段重新累计。每轮训练只比较允许的四项，默认 108 组。训练后固定一对新旧参数，接下来 28 天验证、再 28 天终检，两段齐备才一起开封一次。每段独立空仓启动，计入期末退出成本；中途不换候选。没有训练改进时冻结原参数，照样计入样本外。到期才可开启下一轮，替代原来每周重看留出集的方式。证据过期、缺行情或中途改规则时废弃该轮，不回填。
+- opt_trials 累计本账试验 N，包含重复网格、失败、未获选和规则版本。旧版按记录中的网格量加规则保守折算。外部手工或 AI 试验需要事先登记：rwa_trader.prospective.add_external(store, UTC日期, 唯一批号, 次数)，重复批号幂等。跨账试验不会自动同步。改评估算法须升级 VERSION，配置变动由 policy 识别。opt_rounds 保存冻结状态，opt_oos 按日唯一，optimize_log 记录决策，params 仅接受通过的参数。
+- DSR 使用日夏普、样本长度、总体偏度及非超额峰度，按累计 N 估计最优夏普门槛。试验日夏普离散度下限为 1/√(T−1)，不调低相关试验次数。零波动或无效统计不采纳。夏普年化按 √365，零无风险利率。95% 区间用 7 日循环区块配对重采样 2000 次。短样本和强自相关时仍有估计误差。
+- 两段均须自然平仓至少两次、净收益为正且胜过原参数、夏普超过原方案和 0.5、日净收益差区间下限大于零、DSR ≥ 0.95。日末回撤、50% 跳变损失和最坏单所占用不增加，前两项各不超过 1%。同规则所有完整样本外段（含被否决段）合并后也要通过 DSR 和差额区间。通过后下次日结生效。
+- rule_stats 是冻结候选与原参数之间的配对回放检验，deployed 单列同日期实际执行更新规则的模拟净值及夏普区间；缺相邻净值不估算。两者口径有别。DSR 为该次检验当时的数值，下一轮试验会继续增加 N。小时风险、真实冲击和实盘收益仍待验证。
 
 ## 设计去向（对照 nautilus_trader 的简化）
 
